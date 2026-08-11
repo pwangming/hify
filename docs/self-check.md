@@ -1746,3 +1746,150 @@ Codex 执行 5 Task（`ff94322..80e2702`）+ 终审修缮 2 commit（`70051cd`�
 - Agent 变异③：临时关闭 Agent 与工具选择后，`tool-trace` 不出现，轨迹断言变红；已恢复并由最终完整 E2E 回归验证。
 - 2026-07-18 workflow 旅程变异 DoD：删掉 `kb_1→llm_1` 连线后，运行阶段 `run-chip` 成功断言红（元素不存在）；将 `STUB_VEC` 改为全零后，节点运行输出为 `count: 0`，步骤 15 的命中断言红。两次变异均恢复源码后完整 workflow 旅程重新 `1 passed`。
 - 2026-07-18 Agent 旅程变异④（终审补证，Codex 勾选但未留实录）：临时注释 playwright.config.ts 的 mcp-demo webServer 条目后重跑 agent 旅程，红在预期断言 `agent-journey.spec.ts:40`（`mcp-tool-get_current_time` 发现失败，MCP 互通不是假的）；还原后单跑 agent 旅程 `1 passed`，工作区与提交态 diff 为空。
+
+## 2026-08-11 外部 RAG 服务接入（OpenAPI 工具形态）
+
+外部 Python 食谱 RAG（`recipe-rag-service`，FastAPI + BGE + FAISS + BM25 + DeepSeek）
+接进 Hify。**接入形态是 tool 模块的 OpenAPI 自定义工具，不走 knowledge 模块**——
+它没有 dataset 概念、检索结果没有稳定 chunk/doc id、score 语义与 Hify 的 0.4 全局阈值不可比
+（理由见 `docs/superpowers/specs/2026-08-11-recipe-rag-tool-design.md` §2）。
+
+### 1. 起 RAG 服务
+
+```bash
+export DEEPSEEK_API_KEY="<deepseek-key>"
+export RECIPE_RAG_API_KEY="<自定随机串，admin 页要填同一个>"
+conda run --no-capture-output -n recipe-rag-service \
+  uvicorn recipe_service.api:app --host 0.0.0.0 --port 8000 --workers 1
+```
+
+自检：`curl -s http://127.0.0.1:8000/v1/readiness-checks`
+→ 正确输出 `"status":"ready"` 且四项检查全 `true`。
+
+红灯信号与对应根因：
+- `40004`（configuration is invalid，四项全 false）：**启动 shell 里没 export `RECIPE_RAG_API_KEY`**。
+  `service.py` 的 `startup()` 第一句就是 `if not self.settings.api_key: raise CONFIGURATION_INVALID`。
+  进程会正常起来但状态停在 FAILED——**HTTP 通不等于服务就绪**。
+- `40002`：模型或索引没加载。
+
+**`--host 0.0.0.0` 不能省。** 绑 `127.0.0.1` 时进程照常起、readiness 照常绿，但容器里连不上。
+排障第一步永远是 `ss -ltnp | grep :8000` 看绑的是 `0.0.0.0` 还是 `127.0.0.1`。
+
+### 2. 配置并起 Hify 容器栈
+
+`deploy/.env` 加两行：
+
+```bash
+HIFY_TOOL_OPENAPI_ALLOWED_PRIVATE_HOSTS=host.docker.internal
+HIFY_TOOL_OPENAPI_READ_TIMEOUT_MS=60000
+```
+
+超时取 60000 而非对方文档建议的 180000：Agent 一轮最多 `max-tool-iterations`(5) 次迭代，
+180s×5 = 用户干等 15 分钟。60s 覆盖绝大多数 DeepSeek 生成，超了报错让模型兜底。
+
+```bash
+docker compose --profile app build && docker compose --profile app up -d
+```
+
+三条自检（**必须验到配置真生效那一层，不能只 grep 源文件**）：
+
+```bash
+docker compose exec -T hify-server env | grep HIFY_TOOL_OPENAPI
+# → 两行都在。缺 = .env 没加或容器没重建（env_file 在容器创建时固化，重启容器不够）
+
+docker compose exec -T hify-server getent hosts host.docker.internal
+# → 输出一个私网地址。本机实测是 IPv6 ULA fdc4:f303:9324::254
+# → 无输出 = docker-compose.yml 的 extra_hosts 没生效
+
+docker compose exec -T hify-server curl -s http://host.docker.internal:8000/v1/readiness-checks
+# → "status":"ready"。这一步通了才说明容器→宿主机 RAG 整条链路是活的
+```
+
+> 顺带一条实证：`host.docker.internal` 解析出的是 `fc00::/7` 段的 IPv6 ULA，
+> 正好落在 `SsrfValidator.isIpv6UniqueLocal()` 手工补的那个分支里
+> （Java 的 `isSiteLocalAddress` 只认已废弃的 `fec0::/10`）。
+> **也就是说白名单确实是放行的唯一原因，不是碰巧绕过了校验。**
+
+### 3. admin 注册工具
+
+管理控制台 → 工具注册表 → 新建 → OpenAPI →
+粘 `deploy/recipe-rag-tool-openapi.yaml` 全文 → 鉴权头 `X-API-Key` = `RECIPE_RAG_API_KEY` → 预览。
+
+正确输出：**恰好 2 个** operation（`searchRecipes` / `askRecipe`），
+baseUrl = `http://host.docker.internal:8000`。
+
+红灯信号：
+- 预览出 3 个以上 → 粘成对方的全量 `/openapi.json` 了。
+  `ToolRegistry.expandOpenApi()` 把 spec 里**每个** operation 都展开成一个工具、没有逐条勾选，
+  所以健康检查和统计接口会变成让模型乱调的噪音工具。**必须用裁剪版。**
+- `13001` 解析失败 → 查 YAML 缩进、查 `servers[0].url` 是不是绝对地址。
+
+### 4. 端到端
+
+Agent 模式应用勾上该工具后：
+- 「西红柿炒鸡蛋怎么做？」→ 走 `askRecipe`，回答含**完整操作步骤**
+- 「推荐几个简单的素菜」→ 走 `searchRecipes`，返回候选清单
+
+两句都走同一个工具 = spec 里 `description` 区分度不够，改措辞。
+
+### 5. 已知限制
+
+1. **RAG 并发入口 = 1**，限流 60 请求/分钟（对方文档 §1/§13）。Hify 是 20-50 人 +
+   Agent 一轮最多 5 次工具迭代，两个人同时问就可能撞 `30002`。
+   本轮**刻意不在 Hify 侧加信号量**（加了要先决定粒度，per-tool 得加 DB 字段，是过度设计的起点）。
+   运维口径：先小范围试用、观察轨迹里 `30002` 频率；若成常态，正解是**给 RAG 扩 worker**，
+   而不是在 Hify 侧排队。
+2. **不读 `Retry-After`、不重试。** 模型会看到 `HTTP 429 + 信封`，由它决定要不要换个说法再问。
+   符合对方文档 §13「不要让多层重试叠加」。
+3. **没有 SSE。** OpenAPI 工具通道是同步拿完整 body，吃不了 `text/event-stream`，
+   `/v1/query-streams` 用不上。用户看到的流式来自 Hify 自己那层 LLM。
+4. **响应体 64KB 截断可能吃掉 `request_id`**（它在信封最后一个字段）。实测菜谱约 2.5KB，远不到上限。
+5. **`OpenApiSpecParser` 会丢弃 schema 的取值约束**（本轮用一次性探针实测）：
+   `schemaProp()` 只保留 `type` 和 `description`，**`enum` / `minimum` / `maximum` /
+   嵌套 `properties` 全部丢掉**。后果是模型看不到「分类只能取这九个值」，会自己编然后吃 `10001`。
+   本轮绕法：**把取值约束用大白话写进 `description`**（唯一能活下来的字段）。
+   这影响**所有** OpenAPI 工具而不只本轮；真要修是让 `schemaProp()` 透传 enum 与嵌套 properties。
+6. **RAG 对无关问题不会拒答**（2026-08-11 实测三条）。`main.py` 的 `execute_query` 里
+   **没有任何主题守卫**：任何问题都走「路由 → 混合检索 → 喂 DeepSeek」，
+   只有检索结果**完全为空**才吐 `"抱歉，没有找到相关的食谱信息。"`——
+   而 BM25+向量在 1764 个分段上几乎总能捞到三道菜，那条兜底基本永不触发。实测：
+
+   | 问题 | route | 检索到的"来源" | 回答 |
+   |---|---|---|---|
+   | 今天天气怎么样？ | general | 空气炸锅鸡翅中等 | 说没有天气信息，建议查天气应用 |
+   | 北京到上海怎么走 | general | 炒方便面等 | 说没有交通信息，建议用地图 App |
+   | 帮我写一段 Python 快排代码 | general | 示例菜等 | **真把快排代码写出来了**，还说"作为烹饪助手，我也能帮您解决编程问题" |
+
+   每次都 `llm_calls=2`（路由 1 + 生成 1），即**无关提问也真花 DeepSeek 的钱**。
+   第三行是真问题：模型拿着不相关的菜谱当上下文，**脱离了食谱角色**。
+   想要明确拒答，**最划算的位置是 Hify 侧应用的系统提示词**
+   （「你只回答做菜相关的问题，无关问题礼貌说明，不要调用任何工具」）——
+   在模型决定调工具**之前**就拦住，一分钱不花，纯配置。
+   改 RAG 侧提示词也行，但拦得晚、钱已经花了，且要改另一个仓库。
+
+### 6. 白名单守门的证据链
+
+未做端到端反向验证（要改 `deploy/.env` + 重启 + 重新走一遍对话）。但以下三条已构成完整链条：
+
+1. **单测反向**：`OutboundHttpClientTest.五参send_host未命中白名单_仍被拒` —— 未命中白名单照旧抛 10001；
+   `四参send_内网地址仍被拒_回归防线未破` —— HTTP 节点与内置 HTTP 工具走的四参入口防线没破。
+2. **地址实证**：`host.docker.internal` 解析成 IPv6 ULA，属 `SsrfValidator` 明确拦截的地址类。
+3. **正向实证**：端到端调用成功。而这只可能在「yml → `OpenApiProperties` → `OutboundOptions`」
+   整条配置链路正确读到白名单时才发生。
+
+外加 ArchUnit 规则 `出站内网豁免只给OpenApi工具通道` 做的**故意搞错验证**：
+临时让 `HttpRequestTool` 碰一下 `OutboundOptions`，测试变红并精准点名 `HttpRequestTool.java:72`；
+还原后 6 条规则恢复全绿，且 `git status` 确认靶子文件未混入提交。
+
+### 7. 本地端口约定（本轮踩坑后定死）
+
+`docker-compose.override.yml`（本地联调用，gitignore）原本把沙箱发布在 `127.0.0.1:8000`，
+与 RAG 的 uvicorn 撞车，表现为 `docker compose up` 报
+`ports are not available: exposing port TCP 127.0.0.1:8000`。
+
+**已把沙箱的宿主机发布端口改为 8001**（容器内仍是 8000，healthcheck 不受影响），
+`sandbox/README.md` 同步更新。8000 让给 uvicorn/FastAPI 这类惯用默认，
+两边可长期共存，不必每次改名停用 override。宿主机跑 server 时用
+`HIFY_SANDBOX_BASE_URL=http://127.0.0.1:8001`。
+
+> 容器形态（`--profile app`）**根本不需要 override**——server 经 `sandbox-net` 按服务名直连沙箱。
