@@ -1984,9 +1984,36 @@ X-Tool-Call-Sequence:  2                     仅 Agent 工具调用时发；扁�
 3. **无 `attempt` 字段**：出站层零重试逻辑，字段会恒为 1。演进路径（`X-Attempt` + `-r<n>` 后缀）
    已写进契约 §4.1，将来加重试时是向后兼容的增量变更。
 4. **不做日志聚合平台**（见 §0）。
-5. **留账：Spring MVC 异步执行器未配置**。SSE 派发用的是默认 `SimpleAsyncTaskExecutor`，
-   Spring 自己警告「不适合生产负载」。项目已有配好的 `AsyncConfig`（虚拟线程+有界并发+MDC装饰）
-   但没接到 WebMvc 的异步派发上。非本轮引入，20-50 人规模下大概率无感，**下轮独立处理**。
+5. **Spring MVC 异步执行器的警告 = 噪音（已实测销账，不需要修）**。启动后第一次异步请求时会打一条：
+
+   ```
+   WARN o.s.w.s.m.m.a.RequestMappingHandlerAdapter - !!!
+   Performing asynchronous handling through the default Spring MVC SimpleAsyncTaskExecutor.
+   This executor is not suitable for production use under load.
+   ```
+
+   **看到它不要慌，也不要再查一遍**——2026-08-11 已用线程转储实测过，结论是它不在本项目的热路径上：
+
+   | 项 | 值 |
+   |---|---|
+   | 抓取方式 | `docker compose exec -T hify-server kill -3 1`（JRE 镜像无 jcmd，SIGQUIT 转储进 stdout），每 2 秒一次 |
+   | 窗口 | `08:33:17Z`→`08:38:05Z`，共 **85 次**转储 |
+   | 期间真实流量 | nginx 记录 `POST /api/v1/conversation/messages/stream` `200`、**15240 字节**，时刻 `08:34:32Z`，落在窗口正中 |
+   | 结果 | **`MvcAsync-*` 线程一次都没出现** |
+
+   `SimpleAsyncTaskExecutor` 的线程是用时创建的**平台线程**，请求在飞时必然出现在转储里；
+   85 次覆盖整个请求周期都抓不到，说明**它根本没被用上**。原因：全仓库唯一的异步端点是
+   `ConversationController.sendStream`，返回 `Flux`——Spring MVC 对 reactive 返回值走
+   `ReactiveTypeHandler`，写出发生在 reactive 线程上，不经过 `RequestMappingHandlerAdapter`
+   的 taskExecutor；而那个执行器服务的 `Callable`/`DeferredResult`/`WebAsyncTask` 端点，
+   全仓库**一个都没有**（已 grep 确认）。
+
+   **刻意不配 `WebMvcConfigurer` 去消掉这条警告**：那等于为我们从不使用的路径做配置
+   （CLAUDE.md「不做过度抽象」）。**哪天真加了 `Callable` 返回值的端点，这条结论就失效，届时再配。**
+
+   > 抓取时注意：**虚拟线程不出现在 SIGQUIT 转储里**（只有载体 `ForkJoinPool-1-worker` 会），
+   > 所以这个测试只在一个方向有效——抓到 `MvcAsync` 才能下结论说是平台线程；
+   > 抓不到必须同时证明「期间确实有请求在飞」（本次靠 nginx 访问日志），否则是无效阴性。
 
 ### 6. 两条方法论
 
@@ -1995,7 +2022,12 @@ X-Tool-Call-Sequence:  2                     仅 Agent 工具调用时发；扁�
 实际在 reactive 线程上恒为 null。**跨线程、跨进程的东西必须实测**，一次性探针（跑完即删）
 是很划算的手段：本轮两次用它，一次坐实 bug、一次验证候选方案真能修好，都在写 spec 之前。
 
-**② 状态该放在天然知道它的那一层。** 工具调用序号的位置换过三版：
+**②「留账」也要先测再修。** 本轮尾声差点为这条 Spring 警告开一轮：我原本判断「下轮独立处理」，
+用户说「现在修」，结果实测发现**那个执行器压根不在热路径上**，遂改为只入档不动代码。
+警告文案写得越吓人（"not suitable for production use"），越要先确认它说的东西在不在你的路径上——
+**框架的警告是按通用场景写的，不知道你的代码长什么样。**
+
+**③ 状态该放在天然知道它的那一层。** 工具调用序号的位置换过三版：
 出站层维护 `Map<traceId, counter>`（否——只增不减是内存泄漏，清理要反向耦合进 `TraceIdFilter`）
 → 出站层随机后缀（否——只能「可区分」不能「可定位」，评审指出）
 → **Agent 循环的局部变量**（对——那里天生知道是第几次调用，且随请求结束自然消失，
