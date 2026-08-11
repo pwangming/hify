@@ -59,3 +59,15 @@
     ISO-8601 序列化（api-standards.md 第 4 节）正确对齐。
 20. **ThreadLocal 用完必须在 finally 里 `remove()`**；跨线程传递 traceId 统一走 infra 提供的
     MDC 装饰 executor，禁止业务代码手工 `MDC.get/put` 搬运。
+
+    reactive 链路（SSE 流式对话、Agent 流式、Spring AI 的流式调用）由
+    `infra/web/TracePropagationConfig` 开启的 Reactor 自动上下文传播覆盖，同样**不需要也不允许**
+    业务代码手工搬运。2026-08-11 实测：不开这个机制时，`Schedulers.boundedElastic()` 内部与
+    流中途出错的 `onErrorResume` 里读到的 traceId 都是 null——
+    这正是 `ConversationController.toErrorSse` 曾经把 `traceId: null` 发给前端的原因。
+
+    **例外——往 MDC 放诊断上下文是允许的**：本条禁的是「手工搬运 traceId 跨线程」，
+    而把本层才知道的诊断值放进 MDC 供下游读取（如 `AgentChatService` 写 `toolCallSeq`
+    供出站层拼 `X-Tool-Call-Sequence`）属于 MDC 的正当用途。要求两条：
+    ① 键名用常量、**由消费方定义**（如 `OutboundHttpClient.TOOL_CALL_SEQ_KEY`），禁止两边各写字面量；
+    ② `finally` 里必须 `remove` 自己放的键，且**禁止 `MDC.clear()`**（会误伤 traceId）。

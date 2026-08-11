@@ -93,6 +93,7 @@
 | 日志分区 | `llm_call_log` / `workflow_node_run` 建表即按月分区；应用内 Maintainer 启动时及每月 1 日自动补建未来 3 个月（2026-07 实证：drop 空分区→重启→自动重建。实验同时抓出并修掉会话时区漂移 bug，边界现锚定北京时间零点，见 database-standards §分区运维）。清理 = 手动 drop 旧分区；当前无自动清理，等数据量需要清理时再定保留口径 |
 | 监控 | 一期从简：Actuator + healthcheck + 日志。预留 `/actuator/prometheus`，需要看板时加 Prometheus+Grafana 两个容器即可 |
 | 发布 | `docker compose pull && docker compose up -d`（server 优雅停机兜底）；镜像 tag 用 git sha，可秒回滚 |
+| 跨服务排障 | 用户报障给 traceId（前端在系统级错误里展示、SSE 错误负载与响应头 `X-Trace-Id` 也带）→ `docker compose logs hify-server \| grep <traceId>` 看本侧全过程；其中「出站 … requestId=`<traceId>-<n>`」行给出外部服务侧的 ID，拿它去对方日志 grep 定位那一次调用。**请求超时/连不上时对方的 ID 拿不到，只能靠我们主动下发的这个**——契约与三个链路头的完整定义见 `docs/trace-contract-for-external-services.md` |
 
 ## 5. 网络与安全边界
 

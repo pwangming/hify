@@ -1893,3 +1893,110 @@ Agent 模式应用勾上该工具后：
 `HIFY_SANDBOX_BASE_URL=http://127.0.0.1:8001`。
 
 > 容器形态（`--profile app`）**根本不需要 override**——server 经 `sandbox-net` 按服务名直连沙箱。
+
+## 2026-08-11 全链路 traceId 补齐（reactive 断点 + 出站三头）
+
+起因是接完外部 Python RAG 后要做跨服务日志关联，核查现状时**顺带发现 Java 自己的链路先断了**。
+
+### 0. 先厘清一个常见误解
+
+**全链路追踪不是把各服务日志汇聚到一起，而是让分散的日志能用同一个 ID 关联。**
+两边各写各的日志，排障时拿同一个 ID 去两边 grep。日志聚合是另一回事（平台级），
+`CLAUDE.md` 明确「不做第三方可观测性平台集成」，本轮也不做。
+
+### 1. 修的是什么 bug
+
+`ConversationController.toErrorSse` 里写着 `MDC.get("traceId")`，**明确想**把 traceId
+放进 SSE 错误负载给前端。但它跑在 `onErrorResume` 里。一次性探针实测（Reactor 3.7.11）：
+
+| 场景 | 修复前 | 修复后 |
+|---|---|---|
+| 请求线程 | ✓ | ✓ |
+| 订阅时同步出错（配额拦截、应用不可用） | ✓ | ✓ |
+| `Schedulers.boundedElastic()` 内部 | **null** | ✓ |
+| 流中途出错的 `onErrorResume` | **null** | ✓ |
+
+即：**流式对话中途失败（LLM 超时、断流、落库失败）时前端拿到 null**——恰是用户要报障的那一刻。
+同步接口不受影响。修法是注册 MDC 的 `ThreadLocalAccessor` + `Hooks.enableAutomaticContextPropagation()`，
+零新依赖（`io.micrometer:context-propagation` 已在 classpath），业务代码不用手工搬运。
+
+### 2. 出站三个链路头
+
+契约完整定义见 `docs/trace-contract-for-external-services.md`（交付给外部服务团队的跨仓库契约）。
+
+```
+X-Trace-ID:            a1b2c3d4e5f6a7b8      一轮用户请求内不变
+X-Request-ID:          a1b2c3d4e5f6a7b8-2    每次出站唯一
+X-Tool-Call-Sequence:  2                     仅 Agent 工具调用时发；扁平计数，从 1 起
+```
+
+**序号是扁平计数器，不是 Agent iteration 索引**——`AgentChatService` 的循环内层还有
+`for (ToolCall call : assistant.getToolCalls())`，模型一次可返回多个并行调用，
+按 iteration 索引取号会撞号。非工具出站（workflow HTTP 节点）后缀用 `x`+4位十六进制，与数字序号永不冲突。
+
+### 3. 验收实录（2026-08-11 三条全过）
+
+**A. 流式出错时前端拿得到 traceId**（浏览器验，服务端不会有日志——`toErrorSse` 当时不打日志）
+管理控制台改坏供应商 base-url → 发起流式对话 → DevTools Network → 该 SSE 请求 →
+`event: error` 负载里 `traceId` 为 16 位十六进制而非 `null`。**验完把 base-url 改回去。**
+
+**B/C. 出站日志**（`docker compose logs hify-server | grep 出站`）：
+
+```
+[a44658a9bf0649e1] [loomBoundedElastic-1] 出站 POST host.docker.internal/v1/searches status=200 cost=475ms  requestId=a44658a9bf0649e1-1
+[a44658a9bf0649e1] [loomBoundedElastic-1] 出站 POST host.docker.internal/v1/queries  status=200 cost=9550ms requestId=a44658a9bf0649e1-2
+[e64c9ed2b4464404] [tomcat-handler-270]   出站 GET  api.github.com/zen               status=200 cost=2243ms requestId=e64c9ed2b4464404-x427e
+```
+
+这三行一次性证实四件事：
+
+1. **序号只给工具调用**——前两行数字后缀（`-1`/`-2`，连续不重复），第三行 `x427e`。
+   后缀是数字这件事本身就反证了 `X-Tool-Call-Sequence` 头确实发出去了（MDC 无 seq 会走 `-x` 分支）。
+2. **traceId 按请求隔离**——两次用户请求 ID 不同，不串号。
+3. **Task 1 在真实流量下生效**——`[loomBoundedElastic-1]` 是 **reactive 线程**，
+   而它前面的 traceId 槽位**有值**。修复前这里必然是 `[]`。
+   **这比构造出来的验收 A 更有说服力，因为是真实业务流量跑出来的。**
+4. **模型选对了工具**——先 `searchRecipes` 列候选（475ms，不调 DeepSeek），
+   再 `askRecipe` 要做法（9550ms，调了 DeepSeek）。
+
+**C 的操作细节**：workflow HTTP 节点**不能填内网地址**（`host.docker.internal` 会被 SSRF
+拦在发请求之前、连日志都不产生——HTTP 节点没有白名单，这是 T4b 刻意收窄的）。
+用 `https://api.github.com/zen`（短文本、免鉴权、响应小）；**别用 httpbin**（W3b 那轮踩过）。
+
+红灯信号：
+- 出站日志一行都没有 → 目标是内网地址被 SSRF 拦了，或该次调用压根没发生
+- 工具调用的后缀是 `-x` 而非数字 → Agent 侧序号没写进 MDC，查 `AgentChatService`
+- traceId 槽位是 `[]` 且线程名含 `Elastic` → `TracePropagationConfig` 没被 Spring 扫到
+
+### 4. 验收阶段追加的一处改动
+
+**流式失败在服务端曾经完全静默**：`toErrorSse` 只组装负载不打日志、异常被 `onErrorResume`
+吞掉、到不了全局异常处理器。用户拿 traceId 报障，服务器上 grep 不到任何东西——
+等于本轮只修了「前端拿到 ID」这一半。已补一行日志（BizException→warn 不打栈，其余→error 打栈），
+并补上该文件此前**零覆盖**的错误路径测试。这偏离了原 plan「不许动 ConversationController」的约束，
+经用户拍板批准，已记进 spec 决策 10b。
+
+### 5. 已知边界
+
+1. **定时/启动任务日志仍是 `[]`**（分区维护、僵尸重置、文档自愈）。它们不属于任何请求链路，
+   不算 bug；补法简单（方法开头 `MDC.put` 一个 `cron-xxx-时间戳`），本轮刻意不做以免范围膨胀。
+2. **MCP 出站不带链路头**——MCP 走 `McpClientFactory` 自己的传输层，不经过 `OutboundHttpClient`。
+3. **无 `attempt` 字段**：出站层零重试逻辑，字段会恒为 1。演进路径（`X-Attempt` + `-r<n>` 后缀）
+   已写进契约 §4.1，将来加重试时是向后兼容的增量变更。
+4. **不做日志聚合平台**（见 §0）。
+5. **留账：Spring MVC 异步执行器未配置**。SSE 派发用的是默认 `SimpleAsyncTaskExecutor`，
+   Spring 自己警告「不适合生产负载」。项目已有配好的 `AsyncConfig`（虚拟线程+有界并发+MDC装饰）
+   但没接到 WebMvc 的异步派发上。非本轮引入，20-50 人规模下大概率无感，**下轮独立处理**。
+
+### 6. 两条方法论
+
+**①「代码里写了」不等于「运行时生效」。** 这个 bug 是核查「日志体系是否完整」时顺带发现的，
+不是用户报障发现的——`toErrorSse` 明明写了 `MDC.get("traceId")`，看代码像是做了，
+实际在 reactive 线程上恒为 null。**跨线程、跨进程的东西必须实测**，一次性探针（跑完即删）
+是很划算的手段：本轮两次用它，一次坐实 bug、一次验证候选方案真能修好，都在写 spec 之前。
+
+**② 状态该放在天然知道它的那一层。** 工具调用序号的位置换过三版：
+出站层维护 `Map<traceId, counter>`（否——只增不减是内存泄漏，清理要反向耦合进 `TraceIdFilter`）
+→ 出站层随机后缀（否——只能「可区分」不能「可定位」，评审指出）
+→ **Agent 循环的局部变量**（对——那里天生知道是第几次调用，且随请求结束自然消失，
+既不泄漏也可定位）。**别为可有可无的信息引入需要管理的状态；状态放错层，清理逻辑就会长得很丑。**
