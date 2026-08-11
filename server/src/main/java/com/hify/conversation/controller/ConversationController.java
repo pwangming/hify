@@ -14,6 +14,8 @@ import com.hify.conversation.service.ConversationService;
 import com.hify.conversation.service.StreamEvent;
 import com.hify.infra.security.CurrentUserHolder;
 import jakarta.validation.Valid;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.MediaType;
 import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.web.bind.annotation.DeleteMapping;
@@ -37,6 +39,8 @@ import java.util.List;
 @RestController
 @RequestMapping("/api/v1/conversation")
 public class ConversationController {
+
+    private static final Logger log = LoggerFactory.getLogger(ConversationController.class);
 
     private final ConversationService conversationService;
     private final ObjectMapper objectMapper;
@@ -105,9 +109,22 @@ public class ConversationController {
         }
     }
 
+    /**
+     * 流建立后的失败收敛成 error 事件（连接已 200，改不了状态码）。
+     *
+     * <p>这里<b>必须记一行日志</b>（2026-08-11 补）：此前流式中途失败在服务端完全静默——
+     * 用户拿着 traceId 来报障，服务器上 grep 什么都搜不到，与「全链路可追踪」的目标直接冲突。
+     * 分级：BizException 是已分类的预期失败（配额、供应商不可用），warn 且不打栈；
+     * 其余是没预料到的，error 且打栈。
+     */
     private ServerSentEvent<String> toErrorSse(Throwable ex) {
         int code = ex instanceof BizException b ? b.errorCode().code() : 10000;
         String msg = ex instanceof BizException b ? b.getMessage() : "系统繁忙";
+        if (ex instanceof BizException) {
+            log.warn("流式对话失败 code={} msg={}", code, msg);
+        } else {
+            log.error("流式对话异常失败 code={}", code, ex);
+        }
         return sse("error", new StreamPayloads.Error(code, msg, org.slf4j.MDC.get("traceId")));
     }
 

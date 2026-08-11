@@ -1,5 +1,7 @@
 package com.hify.conversation.controller;
 
+import com.hify.common.exception.BizException;
+import com.hify.common.exception.CommonError;
 import com.hify.conversation.dto.MessageView;
 import com.hify.conversation.dto.SendMessageResponse;
 import com.hify.conversation.service.ConversationService;
@@ -160,6 +162,40 @@ class ConversationControllerTest {
                 .contains("event:message").contains("\"delta\":\"你好，\"")
                 .contains("event:done").contains("\"conversationId\":\"100\"")
                 .contains("\"messageId\":\"200\"").contains("\"promptTokens\":12");
+    }
+
+    @Test
+    void 流式中途出错_error事件带业务码与traceId() throws Exception {
+        // 流中途失败（LLM 超时/断流）：Meta 已发出，之后抛错。此前错误路径零覆盖，本条补上。
+        //
+        // 注意本条能断言什么：这里的 Flux 没有 subscribeOn，全程同线程，**没跨 reactive 边界**，
+        // 所以它守的是「error 事件的负载形状」（业务码/消息/traceId 字段在不在），
+        // 不是「traceId 能否跨线程传播」——后者由 TraceIdPropagationTest 守。
+        // 刻意不在这里制造线程边界：那要 @Import TracePropagationConfig，而它开的是**全局钩子**，
+        // 与同样开关该钩子的 TraceIdPropagationTest 会产生测试间顺序依赖（假绿/假红的温床）。
+        when(conversationService.sendStream(eq(7L), eq(null), eq("你好"), any()))
+                .thenReturn(reactor.core.publisher.Flux.concat(
+                        reactor.core.publisher.Flux.just(new StreamEvent.Meta(100L)),
+                        reactor.core.publisher.Mono.error(new BizException(CommonError.DEPENDENCY_UNAVAILABLE,
+                                "模型服务暂时不可用"))));
+
+        MvcResult res = mockMvc.perform(post("/api/v1/conversation/messages/stream")
+                        .header("Authorization", "Bearer " + memberToken())
+                        .header("X-Trace-Id", "abc1234567890def")
+                        .contentType("application/json")
+                        .content("{\"appId\":\"7\",\"content\":\"你好\"}"))
+                .andExpect(request().asyncStarted())
+                .andReturn();
+
+        String body = mockMvc.perform(asyncDispatch(res))
+                .andReturn().getResponse().getContentAsString(java.nio.charset.StandardCharsets.UTF_8);
+
+        assertThat(body)
+                .contains("event:error")
+                .contains("\"code\":10008")
+                .contains("模型服务暂时不可用")
+                // 关键：用户报障时凭它 grep 日志，不能是 null
+                .contains("\"traceId\":\"abc1234567890def\"");
     }
 
     @Test
