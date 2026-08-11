@@ -18,7 +18,8 @@ import java.util.Map;
  * 出站 HTTP 统一收口（deployment.md §5：tool/workflow 禁止自建客户端）。
  * Redirect.NEVER（3xx 原样返回，封死重定向绕过 SSRF，spec 拍板）；连接/读取双超时外化；
  * 响应体按 max-response-bytes 硬截断（UTF-8 多字节字符可能截出替换符，可接受）。
- * 发请求前必过 SsrfValidator。虚拟线程环境下同步阻塞调用即可。
+ * 发请求前必过 SsrfValidator——除非调用方经 {@link OutboundOptions} 显式豁免特定内网 host
+ * （仅 OpenAPI 工具通道，ArchUnit 守卫）。虚拟线程环境下同步阻塞调用即可。
  */
 @Component
 public class OutboundHttpClient {
@@ -36,8 +37,17 @@ public class OutboundHttpClient {
                 .build();
     }
 
-    /** method 由调用方保证在白名单；任何 HTTP 响应都正常返回，只有网络/校验失败才抛。 */
+    /**
+     * method 由调用方保证在白名单；任何 HTTP 响应都正常返回，只有网络/校验失败才抛。
+     * 无差别禁内网 + 全局超时——HTTP 请求节点与内置 HTTP 工具走这条，签名刻意不变。
+     */
     public OutboundResponse send(String method, String url, Map<String, String> headers, String body) {
+        return send(method, url, headers, body, OutboundOptions.DEFAULTS);
+    }
+
+    /** 带按次覆写的入口（内网白名单/读超时）。仅 OpenAPI 工具通道可用，见 {@link OutboundOptions}。 */
+    public OutboundResponse send(String method, String url, Map<String, String> headers, String body,
+                                 OutboundOptions options) {
         URI uri;
         try {
             uri = URI.create(url);
@@ -51,10 +61,14 @@ public class OutboundHttpClient {
         if (uri.getHost() == null) {
             throw new BizException(CommonError.PARAM_INVALID, "URL 缺少主机名：" + url);
         }
-        ssrfValidator.validate(uri.getHost());
+        if (!options.allows(uri.getHost())) {
+            ssrfValidator.validate(uri.getHost());   // 未豁免的 host 照旧全量校验
+        }
 
+        int readTimeoutMs = options.readTimeoutMs() != null
+                ? options.readTimeoutMs() : props.getReadTimeoutMs();
         HttpRequest.Builder builder = HttpRequest.newBuilder(uri)
-                .timeout(Duration.ofMillis(props.getReadTimeoutMs()));
+                .timeout(Duration.ofMillis(readTimeoutMs));
         try {
             if (headers != null) {
                 headers.forEach(builder::header);

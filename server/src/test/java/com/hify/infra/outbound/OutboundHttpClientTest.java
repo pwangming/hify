@@ -11,6 +11,7 @@ import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Executors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -118,5 +119,46 @@ class OutboundHttpClientTest {
                 () -> client.send("GET", base + "/ok", Map.of("Host", "fake.com"), null));
         assertEquals(10001, ex.errorCode().code());
         assertTrue(ex.getMessage().contains("Host"));
+    }
+
+    // ---- 内网白名单（OpenAPI 工具通道专用，spec 决策 3/4/5）----
+
+    /** 真 SsrfValidator：127.0.0.1 是回环，必被拒——用它当靶子验证白名单是否真的放行。 */
+    private static OutboundHttpClient realSsrfClient() {
+        OutboundProperties props = new OutboundProperties();
+        props.setReadTimeoutMs(1000);
+        props.setMaxResponseBytes(100);
+        return new OutboundHttpClient(new SsrfValidator(), props);
+    }
+
+    @Test
+    void 四参send_内网地址仍被拒_回归防线未破() {
+        BizException ex = assertThrows(BizException.class,
+                () -> realSsrfClient().send("GET", base + "/ok", Map.of(), null));
+        assertEquals(10001, ex.errorCode().code());
+    }
+
+    @Test
+    void 五参send_host命中白名单_放行() {
+        OutboundResponse resp = realSsrfClient().send("GET", base + "/ok", Map.of(), null,
+                new OutboundOptions(Set.of("127.0.0.1"), null));
+        assertEquals(200, resp.status());
+        assertEquals("{\"weather\":\"晴\"}", resp.body());
+    }
+
+    @Test
+    void 五参send_host未命中白名单_仍被拒() {
+        BizException ex = assertThrows(BizException.class,
+                () -> realSsrfClient().send("GET", base + "/ok", Map.of(), null,
+                        new OutboundOptions(Set.of("host.docker.internal"), null)));
+        assertEquals(10001, ex.errorCode().code());
+    }
+
+    @Test
+    void 五参send_读超时可按次放宽() {   // 全局 1000ms 会超时，覆写 5000ms 后 /slow(3s) 应成功
+        OutboundResponse resp = client.send("GET", base + "/slow", Map.of(), null,
+                new OutboundOptions(Set.of(), 5000));
+        assertEquals(200, resp.status());
+        assertEquals("late", resp.body());
     }
 }
