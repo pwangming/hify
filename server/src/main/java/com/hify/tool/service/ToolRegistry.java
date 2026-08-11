@@ -4,6 +4,8 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hify.infra.crypto.SecretCipher;
 import com.hify.infra.outbound.OutboundHttpClient;
+import com.hify.infra.outbound.OutboundOptions;
+import com.hify.tool.config.OpenApiProperties;
 import com.hify.tool.entity.Tool;
 import com.hify.tool.mapper.ToolMapper;
 import com.hify.tool.service.builtin.BuiltinTool;
@@ -43,10 +45,12 @@ public class ToolRegistry {
     private final OutboundHttpClient outboundHttpClient;
     private final ObjectMapper objectMapper;
     private final McpClientFactory mcpClientFactory;
+    private final OutboundOptions openApiOptions;
 
     public ToolRegistry(ToolMapper toolMapper, List<BuiltinTool> builtinTools,
                         SecretCipher secretCipher, OutboundHttpClient outboundHttpClient,
-                        ObjectMapper objectMapper, McpClientFactory mcpClientFactory) {
+                        ObjectMapper objectMapper, McpClientFactory mcpClientFactory,
+                        OpenApiProperties openApiProperties) {
         this.toolMapper = toolMapper;
         this.builtinByName = builtinTools.stream()
                 .collect(Collectors.toMap(BuiltinTool::name, Function.identity()));
@@ -54,6 +58,10 @@ public class ToolRegistry {
         this.outboundHttpClient = outboundHttpClient;
         this.objectMapper = objectMapper;
         this.mcpClientFactory = mcpClientFactory;
+        // 配置→值对象只做一次：注册表是单例，白名单/超时改了要重启生效（与 MCP 白名单同口径）
+        this.openApiOptions = new OutboundOptions(
+                Set.copyOf(openApiProperties.getAllowedPrivateHosts()),
+                openApiProperties.getReadTimeoutMs());
     }
 
     /** 全部 enabled 的内置工具 → ToolCallback（找不到执行器的行跳过并告警）。 */
@@ -133,7 +141,8 @@ public class ToolRegistry {
                     .description(op.description())
                     .inputSchema(op.inputSchema())
                     .build();
-            out.add(new OpenApiToolCallback(def, op, spec.baseUrl(), headers, outboundHttpClient, objectMapper));
+            out.add(new OpenApiToolCallback(def, op, spec.baseUrl(), headers, outboundHttpClient,
+                    objectMapper, openApiOptions));
         }
         return out;
     }

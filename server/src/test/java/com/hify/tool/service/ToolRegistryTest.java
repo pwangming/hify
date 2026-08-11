@@ -5,6 +5,7 @@ import com.hify.infra.crypto.SecretCipher;
 import com.hify.infra.outbound.OutboundHttpClient;
 import com.hify.infra.outbound.SsrfValidator;
 import com.hify.tool.config.McpProperties;
+import com.hify.tool.config.OpenApiProperties;
 import com.hify.tool.entity.Tool;
 import com.hify.tool.mapper.ToolMapper;
 import com.hify.tool.service.builtin.BuiltinTool;
@@ -28,7 +29,7 @@ class ToolRegistryTest {
     private ToolRegistry registry(List<BuiltinTool> builtinTools) {
         return new ToolRegistry(toolMapper, builtinTools,
                 mock(SecretCipher.class), mock(OutboundHttpClient.class), new ObjectMapper(),
-                new McpClientFactory(new SsrfValidator(), new McpProperties()));
+                new McpClientFactory(new SsrfValidator(), new McpProperties()), new OpenApiProperties());
     }
 
     private static BuiltinTool fake(String name, String result) {

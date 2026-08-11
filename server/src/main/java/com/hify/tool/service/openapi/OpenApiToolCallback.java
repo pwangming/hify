@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hify.common.exception.BizException;
 import com.hify.infra.outbound.OutboundHttpClient;
+import com.hify.infra.outbound.OutboundOptions;
 import com.hify.infra.outbound.OutboundResponse;
 import org.springframework.ai.chat.model.ToolContext;
 import org.springframework.ai.tool.ToolCallback;
@@ -19,7 +20,7 @@ import java.util.Map;
 
 /**
  * 一条 OpenAPI 操作适配成 Spring AI ToolCallback。call(argsJson)：按 parameters 把模型参数
- * 填进 path/query/body、并入鉴权头 → 走 OutboundHttpClient（自带 SSRF/双超时）→ 返回文本。
+ * 填进 path/query/body、并入鉴权头 → 走 OutboundHttpClient（自带 SSRF/双超时；本通道可经 OutboundOptions 豁免内网 host 并放宽读超时）→ 返回文本。
  * 任何失败返回「错误：…」文本、绝不抛（不中断 Agent 循环，与内置工具同契约）。
  */
 public class OpenApiToolCallback implements ToolCallback {
@@ -30,15 +31,18 @@ public class OpenApiToolCallback implements ToolCallback {
     private final Map<String, String> authHeaders;
     private final OutboundHttpClient http;
     private final ObjectMapper mapper;
+    private final OutboundOptions options;
 
     public OpenApiToolCallback(ToolDefinition definition, OpenApiToolSpec.Operation op, String baseUrl,
-                               Map<String, String> authHeaders, OutboundHttpClient http, ObjectMapper mapper) {
+                               Map<String, String> authHeaders, OutboundHttpClient http, ObjectMapper mapper,
+                               OutboundOptions options) {
         this.definition = definition;
         this.op = op;
         this.baseUrl = baseUrl;
         this.authHeaders = authHeaders;
         this.http = http;
         this.mapper = mapper;
+        this.options = options;
     }
 
     @Override
@@ -85,7 +89,7 @@ public class OpenApiToolCallback implements ToolCallback {
 
             String url = baseUrl + path + (query.isEmpty() ? "" : "?" + String.join("&", query));
             String bodyStr = hasBody ? mapper.writeValueAsString(body) : null;
-            OutboundResponse resp = http.send(op.method(), url, headers, bodyStr);
+            OutboundResponse resp = http.send(op.method(), url, headers, bodyStr, options);
             return "HTTP " + resp.status() + "\n" + resp.body();
         } catch (BizException e) {
             return "错误：" + e.getMessage();

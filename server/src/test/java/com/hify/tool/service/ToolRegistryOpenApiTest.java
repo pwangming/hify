@@ -5,6 +5,7 @@ import com.hify.infra.crypto.SecretCipher;
 import com.hify.infra.outbound.OutboundHttpClient;
 import com.hify.infra.outbound.SsrfValidator;
 import com.hify.tool.config.McpProperties;
+import com.hify.tool.config.OpenApiProperties;
 import com.hify.tool.entity.Tool;
 import com.hify.tool.mapper.ToolMapper;
 import com.hify.tool.service.builtin.BuiltinTool;
@@ -45,7 +46,7 @@ class ToolRegistryOpenApiTest {
 
         ToolRegistry registry = new ToolRegistry(mapper, List.<BuiltinTool>of(),
                 cipher, mock(OutboundHttpClient.class), new ObjectMapper(),
-                new McpClientFactory(new SsrfValidator(), new McpProperties()));
+                new McpClientFactory(new SsrfValidator(), new McpProperties()), new OpenApiProperties());
 
         List<ToolCallback> callbacks = registry.getToolCallbacks(List.of(9L));
         assertThat(callbacks).hasSize(2);
