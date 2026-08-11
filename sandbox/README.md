@@ -46,8 +46,8 @@ print('网络隔离:', call('def main():\n    import socket; socket.create_conne
 **B. 从宿主机 curl（需 override，见下）**
 
 ```bash
-curl -s http://127.0.0.1:8000/health
-curl -s -X POST http://127.0.0.1:8000/run -H 'Content-Type: application/json' \
+curl -s http://127.0.0.1:8001/health
+curl -s -X POST http://127.0.0.1:8001/run -H 'Content-Type: application/json' \
   -d '{"code":"def main(x):\n    return {\"y\": int(x)+1}","inputs":{"x":"41"},"timeoutMs":5000}'
 ```
 
@@ -61,7 +61,12 @@ curl -s -X POST http://127.0.0.1:8000/run -H 'Content-Type: application/json' \
 services:
   sandbox:
     networks: [sandbox-net, sandbox-dev]
-    ports: ["127.0.0.1:8000:8000"]
+    # 宿主机侧发布 8001（容器内仍是 8000，healthcheck 不受影响）。
+    # 为什么不是 8000（2026-08-11 外部 RAG 接入轮踩过）：8000 是 uvicorn/FastAPI 的惯用默认，
+    # 宿主机上跑的自建 Python 服务（如食谱 RAG）几乎必占它，撞车表现为
+    # `docker compose up` 报 "ports are not available: exposing port TCP 127.0.0.1:8000"。
+    # 把本仓库的开发端口让开，两边就能长期共存，不用每次改名停用本文件。
+    ports: ["127.0.0.1:8001:8000"]
 networks:
   sandbox-dev:
     driver: bridge
@@ -71,13 +76,15 @@ networks:
 
 ```bash
 docker compose up -d --build sandbox                       # 让 override 生效
-HIFY_SANDBOX_BASE_URL=http://127.0.0.1:8000 \
+HIFY_SANDBOX_BASE_URL=http://127.0.0.1:8001 \
   mvn -f server/pom.xml spring-boot:run                     # server 指向发布出来的端口
 cd web && pnpm dev                                         # 另开终端起前端
 ```
 
 > ⚠️ override 的非 internal 网络会**恢复沙箱出网能力**——本地图方便可接受，切勿带进生产。
 > 要验证生产隔离形态，临时把 `docker-compose.override.yml` 改个名再 `up` 即可。
+> 注意：容器形态（`--profile app`，server 也在容器里）**根本不需要本文件**——
+> server 经 `sandbox-net` 按服务名直连沙箱，这条路才是生产形态。
 
 ## 单元测试（不需要 Docker）
 
