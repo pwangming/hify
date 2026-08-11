@@ -5,6 +5,7 @@ import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.slf4j.MDC;
 
 import java.io.IOException;
 import java.io.OutputStream;
@@ -39,6 +40,10 @@ class OutboundHttpClientTest {
             try { Thread.sleep(3000); } catch (InterruptedException ignored) { }
             respond(ex, 200, "late");
         });
+        server.createContext("/headers", ex -> respond(ex, 200,
+                "trace=" + ex.getRequestHeaders().getFirst("X-Trace-ID")
+                        + ";rid=" + ex.getRequestHeaders().getFirst("X-Request-ID")
+                        + ";seq=" + ex.getRequestHeaders().getFirst("X-Tool-Call-Sequence")));
         server.createContext("/echo", ex -> {
             String reqBody = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
             respond(ex, 200, ex.getRequestMethod() + ":" + reqBody);
@@ -160,5 +165,56 @@ class OutboundHttpClientTest {
                 new OutboundOptions(Set.of(), 5000));
         assertEquals(200, resp.status());
         assertEquals("late", resp.body());
+    }
+
+    // ---- 出站链路头（2026-08-11 spec §3.2 + docs/trace-contract-for-external-services.md §1）----
+
+    private static final String TRACE = "abc1234567890def";
+
+    @Test
+    void 工具调用_三个头齐全且RequestId为trace加seq() {
+        MDC.put("traceId", TRACE);
+        MDC.put(OutboundHttpClient.TOOL_CALL_SEQ_KEY, "2");
+        try {
+            OutboundResponse resp = client.send("GET", base + "/headers", Map.of(), null);
+            assertEquals("trace=" + TRACE + ";rid=" + TRACE + "-2;seq=2", resp.body());
+        } finally {
+            MDC.clear();
+        }
+    }
+
+    @Test
+    void 非工具调用_无seq头且RequestId后缀为x开头() {   // workflow HTTP 节点走这条
+        MDC.put("traceId", TRACE);
+        try {
+            OutboundResponse resp = client.send("GET", base + "/headers", Map.of(), null);
+            assertTrue(resp.body().startsWith("trace=" + TRACE + ";rid=" + TRACE + "-x"), resp.body());
+            assertTrue(resp.body().endsWith(";seq=null"), resp.body());
+            // 后缀恒为 x + 4 位十六进制，故总长固定
+            assertEquals(("trace=" + TRACE + ";rid=" + TRACE + "-xffff;seq=null").length(),
+                    resp.body().length(), resp.body());
+        } finally {
+            MDC.clear();
+        }
+    }
+
+    @Test
+    void 无请求上下文_一个头都不发_不伪造ID() {   // 定时任务、启动自愈
+        MDC.clear();
+        OutboundResponse resp = client.send("GET", base + "/headers", Map.of(), null);
+        assertEquals("trace=null;rid=null;seq=null", resp.body());
+    }
+
+    @Test
+    void 调用方自传同名头时不被覆盖() {
+        MDC.put("traceId", TRACE);
+        MDC.put(OutboundHttpClient.TOOL_CALL_SEQ_KEY, "2");
+        try {
+            OutboundResponse resp = client.send("GET", base + "/headers",
+                    Map.of("X-Request-ID", "caller-supplied"), null);
+            assertTrue(resp.body().contains(";rid=caller-supplied;"), resp.body());
+        } finally {
+            MDC.clear();
+        }
     }
 }
