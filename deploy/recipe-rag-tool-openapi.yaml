@@ -1,0 +1,85 @@
+# 食谱 RAG 服务（recipe-rag-service）接入 Hify 用的裁剪版 OpenAPI 文档。
+# 只保留两条真正给模型用的操作；健康检查与统计接口刻意不列（列了就会变成工具）。
+# 用法：admin → 工具注册表 → 新建 OpenAPI 工具 → 把本文件全文粘进「OpenAPI 文档」框，
+#      鉴权头填 X-API-Key = <RECIPE_RAG_API_KEY>。
+# 上游契约来源：recipe-rag-service/docs/java-service-integration.md
+#
+# ⚠ 写这份文档时必须知道的一条：Hify 的 OpenApiSpecParser.schemaProp() 只保留每个字段的
+#   type 和 description，**enum / minimum / maximum / 嵌套 properties 全部会被丢弃**
+#   （2026-08-11 用探针实测确认）。所以所有取值约束都必须**用大白话写进 description**，
+#   写成 enum 等于没写——模型看不到，只会瞎编，然后被上游以 10001 打回。
+#   下面 enum 与 minimum/maximum 仍然保留，是给人看的（也留待解析器将来变聪明）。
+openapi: 3.0.3
+info:
+  title: 食谱知识库
+  version: "1.0"
+servers:
+  # 决定 baseUrl。RAG 跑宿主机、Hify server 跑容器，所以不能写 127.0.0.1（那是容器自己）。
+  # 该 host 必须同时出现在 HIFY_TOOL_OPENAPI_ALLOWED_PRIVATE_HOSTS 里，否则被 SSRF 拦。
+  - url: http://host.docker.internal:8000
+paths:
+  /v1/searches:
+    post:
+      operationId: searchRecipes
+      summary: 按关键词或条件检索候选菜品清单
+      description: >-
+        用于「有哪些菜」「推荐几个简单的素菜」这类需要候选清单的问题，可按分类和难度筛选。
+        返回每道菜的名称、分类、难度和一段摘录。注意摘录只有开头 300 字，不含完整做法步骤，
+        所以用户问「某道菜具体怎么做」时不要用本接口，改用 askRecipe。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [query]
+              properties:
+                query:
+                  type: string
+                  description: 检索词，1-500 字
+                top_k:
+                  type: integer
+                  description: 返回几条候选，取 1 到 5 之间的整数，不填默认 3
+                  minimum: 1
+                  maximum: 5
+                filters:
+                  type: object
+                  description: >-
+                    可选的筛选条件，是一个对象，最多包含 category 和 difficulty 两个字段，
+                    不筛选就整个不传。category 只能取这九个值之一：荤菜、素菜、汤品、甜品、
+                    早餐、主食、水产、调料、饮品。difficulty 只能取这五个值之一：非常简单、
+                    简单、中等、困难、非常困难。取其它值会被拒绝，所以拿不准就别传这个字段。
+                    例：{"category": "素菜", "difficulty": "简单"}
+                  properties:
+                    category:
+                      type: string
+                      description: 分类
+                      enum: [荤菜, 素菜, 汤品, 甜品, 早餐, 主食, 水产, 调料, 饮品]
+                    difficulty:
+                      type: string
+                      description: 难度
+                      enum: [非常简单, 简单, 中等, 困难, 非常困难]
+      responses:
+        "200":
+          description: 检索结果
+  /v1/queries:
+    post:
+      operationId: askRecipe
+      summary: 就某道菜或某个做法提问，返回完整答案
+      description: >-
+        用于「西红柿炒鸡蛋怎么做」这类需要完整食材、用量和操作步骤的问题。
+        服务端会自己检索并生成完整回答，可能需要十几秒。一次只问一个问题。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [question]
+              properties:
+                question:
+                  type: string
+                  description: 用户的问题，1-500 字
+      responses:
+        "200":
+          description: 完整回答与来源

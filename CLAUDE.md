@@ -58,7 +58,9 @@ LLM 节点已覆盖编排里"调一次模型"的需求，而"让编排中的某�
 - 插件市场 / 插件化运行时架构
 - 内置工具市场（50+预置工具）
 - 模型负载均衡与精细配额管理
-- 外部知识库API对接
+- 外部知识库API对接（**2026-08-11 澄清**：外部 RAG 服务经 tool 模块以自定义工具形态接入，
+  不走 knowledge 模块、不做 dataset 级对接——理由见
+  `docs/superpowers/specs/2026-08-11-recipe-rag-tool-design.md` §2。本条依然成立）
 - 多工作空间 / 多租户隔离
 - SSO（管理员手动建账号即可）
 - Kubernetes / Terraform 等高级部署方式（一期；演进见 scaling-path.md）

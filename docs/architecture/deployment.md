@@ -108,12 +108,21 @@
   一期拍板（2026-07-11，W3b spec）：3xx 一律**不跟随**（status+Location 原样返回节点输出，
   彻底封死重定向绕过）；不做 DNS pinning（校验与连接间的 rebinding 窗口以一期威胁模型
   评估可接受，二期对外开放时收紧）。
-  内网白名单（2026-07-15，T4b spec 重议）：**仅对 MCP 出站生效**——
-  `hify.tool.mcp.allowed-private-hosts`（yml/.env，精确 host、忽略大小写），命中即跳过禁内网
-  校验，重定向禁令与超时不豁免；运维改配置+重启生效。依据「URL 由谁控制」的威胁模型：
-  MCP 地址仅 admin 注册（受信）；HTTP 节点 URL 任何成员可填、内置 HTTP 工具的 URL 由模型
-  决定（提示注入可操纵）——后两类维持无差别禁内网。原「查 system_setting」预留因模块边界
-  （SsrfValidator 在 infra 只依赖 common，system_setting 属 provider）放弃，改在 tool 模块配置收口。
+  内网白名单（2026-07-15 T4b spec 立，2026-08-11 外部 RAG 接入轮扩）：
+  **对 MCP 出站与 OpenAPI 自定义工具出站生效**——
+  `hify.tool.mcp.allowed-private-hosts` / `hify.tool.openapi.allowed-private-hosts`
+  （yml/.env，精确 host、忽略大小写），命中即跳过禁内网校验，重定向禁令与超时不豁免；
+  运维改配置+重启生效。判据是「URL 由谁控制」：MCP 地址与 OpenAPI 工具的 baseUrl
+  （取自 admin 提交的 spec 的 `servers[0].url`）**都只有 admin 能写**，属受信输入；
+  而 HTTP 请求节点 URL 任何成员可填、内置 HTTP 工具的 URL 由模型决定（提示注入可操纵）——
+  **后两类维持无差别禁内网，且由 ArchUnit 规则「出站内网豁免只给OpenApi工具通道」焊死**
+  （`LayerRulesTest`，规则守的是「谁能依赖 `OutboundOptions`」）。
+  实现上，OpenAPI 工具走 `infra` 的 `OutboundHttpClient` 五参重载（四参入口维持无差别禁内网，
+  签名不变即是行为不变的编译期保证），MCP 走 `McpClientFactory` 自己的白名单判断。
+  同一段配置还外化了本通道的读超时 `hify.tool.openapi.read-timeout-ms`（默认 15000 = 与全局一致），
+  给「后端还要再调一次 LLM」的自建服务（如外部 RAG）留出放宽空间。
+  原「查 system_setting」预留因模块边界（SsrfValidator 在 infra 只依赖 common，
+  system_setting 属 provider）放弃，改在 tool 模块配置收口。
 - **MCP 连接的落地细节（2026-07-15，T4a spec）**：MCP **只支持远程 HTTP**
   （`streamable_http` 默认 / `sse` 兼容），**不支持 stdio**——stdio 要求在 server 容器内 spawn
   子进程执行第三方代码，与「不可信代码绝不进 server、代码执行进独立沙箱」的既定姿态冲突。
