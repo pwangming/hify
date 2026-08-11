@@ -63,4 +63,21 @@ class LayerRulesTest {
     static final ArchRule 事务注解不在service层之外的方法 = noMethods()
             .that().areDeclaredInClassesThat().resideOutsideOfPackage("..service..")
             .should().beAnnotatedWith(Transactional.class);
+
+    /**
+     * 出站内网豁免只给 OpenAPI 自定义工具通道用（2026-08-11 外部 RAG 接入轮 spec 决策 3/6）。
+     *
+     * <p>{@code OutboundOptions} 是唯一能豁免「禁内网」的入口。允许触碰它的只有三处：
+     * infra 自己（定义方）、{@code ToolRegistry}（把 admin 配置组装成值对象）、
+     * {@code OpenApiToolCallback}（发请求）。特别地，<b>HTTP 请求节点与内置 HTTP 工具永远不许</b>——
+     * 前者的 URL 任何成员可填，后者的 URL 由模型决定（提示注入可操纵），
+     * 它们必须维持无差别禁内网（deployment.md §5 的威胁模型）。
+     */
+    @ArchTest
+    static final ArchRule 出站内网豁免只给OpenApi工具通道 = noClasses()
+            .that().resideOutsideOfPackage("com.hify.infra.outbound..")
+            .and().doNotHaveFullyQualifiedName("com.hify.tool.service.ToolRegistry")
+            .and().doNotHaveFullyQualifiedName("com.hify.tool.service.openapi.OpenApiToolCallback")
+            .should().dependOnClassesThat()
+            .haveFullyQualifiedName("com.hify.infra.outbound.OutboundOptions");
 }
