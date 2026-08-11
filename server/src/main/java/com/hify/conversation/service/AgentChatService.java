@@ -3,6 +3,8 @@ package com.hify.conversation.service;
 import com.hify.conversation.config.AgentProperties;
 import com.hify.conversation.dto.MessageToolCall;
 import com.hify.conversation.entity.Message;
+import com.hify.infra.outbound.OutboundHttpClient;
+import org.slf4j.MDC;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.messages.ToolResponseMessage;
@@ -49,6 +51,7 @@ public class AgentChatService {
         List<MessageToolCall> trace = new ArrayList<>();
         int promptTokens = 0;
         int completionTokens = 0;
+        int toolCallSeq = 0;   // 扁平计数：跨 iteration 与并行调用连续递增（契约 §2.3）
         String lastText = "";
 
         for (int i = 0; i < props.maxToolIterations(); i++) {
@@ -75,12 +78,19 @@ public class AgentChatService {
                     result = "错误：工具不存在：" + call.name();
                     ok = false;
                 } else {
+                    // 序号放进 MDC 供出站层拼 X-Request-ID / X-Tool-Call-Sequence（spec 决策 6c）。
+                    // 只有这里知道当前是第几次工具调用；出站层自己造随机值只能「可区分」不能「可定位」。
+                    // 用扁平计数而非外层 i——一次 iteration 可返回多个并行调用，按 i 取号会撞号。
+                    // finally 必须 remove（虚拟线程载体会复用，不清会串味）；禁止 clear，会误伤 traceId。
+                    MDC.put(OutboundHttpClient.TOOL_CALL_SEQ_KEY, String.valueOf(++toolCallSeq));
                     try {
                         result = cb.call(call.arguments());
                         ok = true;
                     } catch (RuntimeException ex) {
                         result = "错误：工具执行失败：" + ex.getMessage();
                         ok = false;
+                    } finally {
+                        MDC.remove(OutboundHttpClient.TOOL_CALL_SEQ_KEY);
                     }
                 }
                 trace.add(new MessageToolCall(call.name(), call.arguments(), result));

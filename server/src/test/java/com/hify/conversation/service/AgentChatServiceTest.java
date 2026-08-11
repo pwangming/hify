@@ -2,7 +2,9 @@ package com.hify.conversation.service;
 
 import com.hify.conversation.config.AgentProperties;
 import com.hify.conversation.entity.Message;
+import com.hify.infra.outbound.OutboundHttpClient;
 import org.junit.jupiter.api.Test;
+import org.slf4j.MDC;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.metadata.ChatResponseMetadata;
@@ -132,6 +134,70 @@ class AgentChatServiceTest {
         withScript(5, script).run(null, "", List.of(userMsg("q")),
                 List.of(fakeTool("http_request", "R")), events::add);
         assertThat(events.get(0).ok()).isFalse();
+    }
+
+    // ---- 工具调用序号（2026-08-11 spec 决策 6：扁平计数，不是 iteration 索引）----
+
+    /** 记录每次被调用时 MDC 里的 toolCallSeq，用于断言序号分配。 */
+    private static ToolCallback recordingTool(String name, List<String> seenSeq) {
+        return new ToolCallback() {
+            public ToolDefinition getToolDefinition() {
+                return DefaultToolDefinition.builder().name(name).description("d").inputSchema("{}").build();
+            }
+            public String call(String toolInput) {
+                seenSeq.add(MDC.get(OutboundHttpClient.TOOL_CALL_SEQ_KEY));
+                return "ok";
+            }
+            public String call(String toolInput, ToolContext ctx) { return call(toolInput); }
+        };
+    }
+
+    /** 一次模型响应返回多个并行工具调用——这正是「按 iteration 索引取号会撞号」的场景。 */
+    private static ChatResponse assistantWithParallelToolCalls(String toolName, int n) {
+        List<AssistantMessage.ToolCall> calls = new ArrayList<>();
+        for (int i = 1; i <= n; i++) {
+            calls.add(new AssistantMessage.ToolCall("id" + i, "function", toolName, "{}"));
+        }
+        return new ChatResponse(List.of(new Generation(new AssistantMessage("", Map.of(), calls))),
+                ChatResponseMetadata.builder().usage(new DefaultUsage(1, 1, 2)).build());
+    }
+
+    @Test
+    void 同一轮内并行工具调用_序号不撞号() {
+        List<String> seen = new ArrayList<>();
+        Deque<ChatResponse> script = new ArrayDeque<>(List.of(
+                assistantWithParallelToolCalls("t", 2),
+                finalAnswer("done")));
+        withScript(5, script).run(null, "", List.of(userMsg("q")), List.of(recordingTool("t", seen)));
+        // 关键断言：不是 "1","1"——两个并行调用必须拿到不同序号
+        assertThat(seen).containsExactly("1", "2");
+    }
+
+    @Test
+    void 跨iteration继续递增() {
+        List<String> seen = new ArrayList<>();
+        Deque<ChatResponse> script = new ArrayDeque<>(List.of(
+                assistantWithToolCall("t", "{}"),
+                assistantWithToolCall("t", "{}"),
+                finalAnswer("done")));
+        withScript(5, script).run(null, "", List.of(userMsg("q")), List.of(recordingTool("t", seen)));
+        assertThat(seen).containsExactly("1", "2");
+    }
+
+    @Test
+    void 循环结束后MDC被清干净_且不误伤traceId() {
+        MDC.put("traceId", "t0");
+        try {
+            List<String> seen = new ArrayList<>();
+            Deque<ChatResponse> script = new ArrayDeque<>(List.of(
+                    assistantWithToolCall("t", "{}"),
+                    finalAnswer("done")));
+            withScript(5, script).run(null, "", List.of(userMsg("q")), List.of(recordingTool("t", seen)));
+            assertThat(MDC.get(OutboundHttpClient.TOOL_CALL_SEQ_KEY)).isNull();
+            assertThat(MDC.get("traceId")).isEqualTo("t0");   // 只清自己放的，禁止 MDC.clear()
+        } finally {
+            MDC.clear();
+        }
     }
 
     private static Message userMsg(String content) {
