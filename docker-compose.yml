@@ -80,6 +80,11 @@ services:
       # Maintainer 增量分区已在代码里显式带偏移，双保险）。顺带日志时间戳变本地时间。
       TZ: Asia/Shanghai
     networks: [frontend, backend, sandbox-net]   # 唯一三网皆通的枢纽
+    # 让容器内能解析宿主机：自建 RAG / MCP 等服务跑在宿主机时用得上。
+    # Docker Desktop 会自动注入这个名字，但纯 Linux Docker Engine 不会——显式声明才两边都成立。
+    # 解析结果是宿主网关 IP（私网段），要真正连通还需把该 host 加进对应通道的内网白名单。
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       postgres:
         condition: service_healthy   # Flyway 启动迁移必须等库就绪
