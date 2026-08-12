@@ -1,0 +1,27 @@
+# Hify 监控栈 —— Prometheus 抓取配置（2026-08-12 监控地基 P0）
+# 设计见 docs/superpowers/specs/2026-08-12-monitoring-p0-design.md
+#
+# ⚠️ job_name 是契约：告警规则里的 up{job="hify-server"} 直接引它。改名不会报错，
+#    只会让「server 不可达」这条告警的表达式匹配不到任何序列——即永远不触发。
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  # 应用指标。只抓容器里的 server（spec 决策 5）：
+  # 宿主机开发形态下 server 不在这张网上，此 target 会是 DOWN——那是预期行为。
+  # 之所以不额外配一个 host.docker.internal:8080 兜底：两个 target 里必然有一个长期红着，
+  # 而「首页长期红着」会训练人无视告警状态，比少一个 target 更糟。
+  # 宿主机形态想看指标，直接开 http://localhost:8080/actuator/prometheus 看原始文本即可。
+  - job_name: hify-server
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ['hify-server:8080']
+
+  # 宿主机指标（磁盘/内存/CPU）。磁盘是单机部署最经典的死法，也是本项目唯一
+  # 靠容器视角看不见的风险：PG 数据 + 文档原始文件 bytea + 向量 HNSW 索引 +
+  # llm_call_log 分区表（只建不删，当前无保留期清理），全在宿主机那一块盘上。
+  - job_name: node-exporter
+    static_configs:
+      - targets: ['node-exporter:9100']

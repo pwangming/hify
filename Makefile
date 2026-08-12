@@ -20,7 +20,7 @@ DIST_DIR   := dist
 .DEFAULT_GOAL := help
 # .PHONY：声明这些目标“不是真实文件名”。否则若恰好存在同名文件/目录，Make 会以为
 # “目标已是最新”而跳过。我们的 start/build 等都是动作而非文件，故全列为 PHONY。
-.PHONY: help start stop restart build build-backend build-web clean package app-up app-down app-ps
+.PHONY: help start stop restart build build-backend build-web clean package app-up app-down app-ps mon-up mon-down mon-ps
 
 help:
 	@echo "Hify 可用命令："
@@ -33,6 +33,9 @@ help:
 	@echo "  make app-up    全套容器形态：构建镜像并拉起 4 容器（nginx/server/sandbox/postgres）"
 	@echo "  make app-down  全套容器形态：停止（数据卷保留）"
 	@echo "  make app-ps    全套容器形态：查看容器状态"
+	@echo "  make mon-up    全套 + 监控栈：Prometheus / Grafana / node_exporter"
+	@echo "  make mon-down  停监控栈（数据卷保留）"
+	@echo "  make mon-ps    查看全套 + 监控栈容器状态"
 
 # 行首 @ 表示“执行但不回显这行命令本身”，输出更干净。
 # start/stop 只是转调脚本——把“入口”和“实现”分开：脚本管细节，Make 管编排。
@@ -57,6 +60,20 @@ app-down:
 
 app-ps:
 	docker compose --profile app ps
+
+# 监控栈（spec 2026-08-12 监控地基 P0）。依赖全套形态：Prometheus 抓的是容器里的 hify-server，
+# 宿主机开发形态下抓不到（那时直接看 http://localhost:8080/actuator/prometheus 原始文本即可）。
+# Grafana    http://127.0.0.1:3000  （admin / $$GRAFANA_ADMIN_PASSWORD，默认 admin）
+# Prometheus http://127.0.0.1:9090
+# 两者都只绑本机（无鉴权/弱口令，绝不对外）；远程机器用 SSH 隧道，见 README「监控栈」。
+mon-up:
+	docker compose --profile app --profile monitoring up -d --build
+
+mon-down:
+	docker compose --profile monitoring down
+
+mon-ps:
+	docker compose --profile app --profile monitoring ps
 
 # build 依赖 build-backend 与 build-web：执行 `make build` 会按序先构建后端再构建前端。
 build: build-backend build-web
@@ -95,6 +112,9 @@ package: build
 	 cp deploy/nginx/Dockerfile deploy/nginx/nginx.conf deploy/nginx/gen-self-signed-cert.sh "$$STAGE/deploy/nginx/"; \
 	 mkdir -p "$$STAGE/deploy/backup"; \
 	 cp deploy/backup/pg-backup.sh deploy/backup/README.md "$$STAGE/deploy/backup/"; \
+	 mkdir -p "$$STAGE/deploy/prometheus" "$$STAGE/deploy/grafana"; \
+	 cp deploy/prometheus/prometheus.yml "$$STAGE/deploy/prometheus/"; \
+	 cp -r deploy/grafana/. "$$STAGE/deploy/grafana/"; \
 	 tar -czf $(DIST_DIR)/hify-$$VER.tar.gz -C $(DIST_DIR) "hify-$$VER"; \
 	 rm -rf "$$STAGE"; \
 	 echo "✓ 已生成 $(DIST_DIR)/hify-$$VER.tar.gz"

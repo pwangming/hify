@@ -1,9 +1,12 @@
 # Hify 单机部署编排（deployment.md「单机 4 容器」落地，设计见
 # docs/superpowers/specs/2026-07-16-deployment-containerization-design.md）。
 #
-# 两种形态（compose profiles）：
+# 三种形态（compose profiles）：
 #   日常开发：docker compose up -d                 → 仅 postgres + sandbox（server/前端跑宿主机）
 #   全套形态：docker compose --profile app up -d   → nginx / hify-server / sandbox / postgres
+#   带监控：  docker compose --profile app --profile monitoring up -d（= make mon-up）
+#            → 再加 prometheus / grafana / node-exporter。监控栈依赖全套形态：
+#              Prometheus 抓的是容器里的 hify-server，宿主机开发形态下抓不到（预期行为）
 #
 # 全套形态的两个前置步骤（缺任一会启动失败并报清晰错误，不会静默错配）：
 #   1) bash deploy/nginx/gen-self-signed-cert.sh   # 生成自签证书（gitignore 不入库）
@@ -79,7 +82,9 @@ services:
       # 分区边界锚定北京时间（护住 Flyway 首跑建库时 V12/V21 的裸日期字面量按 +08 解释；
       # Maintainer 增量分区已在代码里显式带偏移，双保险）。顺带日志时间戳变本地时间。
       TZ: Asia/Shanghai
-    networks: [frontend, backend, sandbox-net]   # 唯一三网皆通的枢纽
+    # monitoring 为 2026-08-12 追加：让 Prometheus 抓得到 /actuator/prometheus，
+    # 同时不必把 Prometheus 塞进 backend（塞进去它就同时能连 postgres）。
+    networks: [frontend, backend, sandbox-net, monitoring]   # 唯一四网皆通的枢纽
     # 让容器内能解析宿主机：自建 RAG / MCP 等服务跑在宿主机时用得上。
     # Docker Desktop 会自动注入这个名字，但纯 Linux Docker Engine 不会——显式声明才两边都成立。
     # 解析结果是宿主网关 IP（私网段），要真正连通还需把该 host 加进对应通道的内网白名单。
@@ -125,10 +130,102 @@ services:
     mem_limit: 256m
     logging: *log-rotate
 
+  # ===== 监控栈（profile: monitoring，2026-08-12 监控地基 P0）=====
+  # 起法：docker compose --profile app --profile monitoring up -d（或 make mon-up）
+  # 只在全套形态下有意义——Prometheus 抓的是容器里的 hify-server（spec 决策 5）。
+  # 设计见 docs/superpowers/specs/2026-08-12-monitoring-p0-design.md
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    container_name: hify-prometheus
+    profiles: [monitoring]
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      # 默认 15d 看不出月度趋势；指标存储与流量无关、体积极小，30d 几乎不占地方
+      - '--storage.tsdb.retention.time=30d'
+    volumes:
+      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - hify-promdata:/prometheus
+    ports:
+      # 只绑本机：Prometheus 无鉴权，绝不能对内网/公网开放。远程 VM 上用 SSH 隧道看（README）
+      - "127.0.0.1:9090:9090"
+    networks: [monitoring]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:9090/-/healthy"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+    mem_limit: 1g
+    logging: *log-rotate
+
+  node-exporter:
+    image: prom/node-exporter:v1.9.1
+    container_name: hify-node-exporter
+    profiles: [monitoring]
+    command:
+      # 容器里看到的根是它自己的镜像层。不指向挂进来的宿主机根，磁盘数字就是假的——
+      # 而磁盘恰恰是加这个容器的全部理由（笔记 §11.5：单机部署最经典的死法）。
+      - '--path.rootfs=/host'
+    volumes:
+      # 只读挂宿主机根。原本想用 `:ro,rslave`（让宿主机之后新挂载的分区也能被看见），
+      # 但 Docker Desktop / WSL2 的 VM 里 / 不是 shared mount，会直接起不来：
+      #   Error response from daemon: path / is mounted on / but it is not a shared mount
+      # 代价是容器启动后新挂上去的分区看不见——单机部署里加盘本来就要改编排，可接受。
+      - /:/host:ro
+    networks: [monitoring]
+    pid: host          # 进程/负载类指标取自宿主机而非容器命名空间
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:9100/metrics"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+    mem_limit: 128m
+    logging: *log-rotate
+
+  grafana:
+    image: grafana/grafana:11.6.1
+    container_name: hify-grafana
+    profiles: [monitoring]
+    environment:
+      # 密码走 compose 变量替换（读**仓库根目录**的 .env），不用 env_file: deploy/.env——
+      # 那份里有 JWT 密钥与加密主密钥，整份注进第三方镜像是没必要的暴露面扩大。
+      # 与上面 POSTGRES_PASSWORD 的做法一致。
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      TZ: Asia/Shanghai
+    volumes:
+      # 数据源/看板加载器/告警规则全部走 provisioning 文件：入库、可 review、容器重建不丢
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - hify-grafanadata:/var/lib/grafana
+    ports:
+      # 同 Prometheus：只绑本机。默认口令是 admin，绝不对外开（spec 决策 11）
+      - "127.0.0.1:3000:3000"
+    networks: [monitoring]
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "wget --spider -q http://127.0.0.1:3000/api/health || exit 1"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 30s
+    mem_limit: 512m
+    logging: *log-rotate
+
 networks:
   frontend:
     driver: bridge
   backend:
+    driver: bridge
+  # 监控栈专用（2026-08-12）。单独开一张网而不是把 Prometheus 塞进 backend，
+  # 是为了让监控栈够不到 postgres 与 sandbox（deployment.md §5 的最小连通性原则）。
+  monitoring:
     driver: bridge
   # internal: true = 禁一切出网（deployment.md §5：sandbox 无外网路由）。
   # 代价：宿主机也访问不到沙箱，本地联调见 sandbox 服务注释。
@@ -138,3 +235,7 @@ networks:
 
 volumes:
   hify-pgdata:
+  # 监控栈数据（2026-08-12）。指标存储与流量无关、体积极小；Grafana 卷只存它自己的
+  # 内部状态（用户/偏好），看板与告警来自 provisioning 文件，删卷不丢配置。
+  hify-promdata:
+  hify-grafanadata:
