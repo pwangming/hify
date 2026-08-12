@@ -87,6 +87,12 @@ public class OutboundHttpClient {
                 ? options.readTimeoutMs() : props.getReadTimeoutMs();
         HttpRequest.Builder builder = HttpRequest.newBuilder(uri)
                 .timeout(Duration.ofMillis(readTimeoutMs));
+        if ("http".equalsIgnoreCase(scheme)) {
+            // 明文目标降 HTTP/1.1：JDK 默认 HTTP_2 在 http:// 上没有 ALPN 可用，只能先发
+            // Upgrade: h2c 试探，不支持 h2c 的服务端（uvicorn 等）会记 WARNING 再降级——
+            // 每次出站白跑一轮协商且污染对方日志。https 保持默认，ALPN 静默协商无此代价。
+            builder.version(HttpClient.Version.HTTP_1_1);
+        }
         String traceId = MDC.get(TRACE_ID_KEY);
         String seq = MDC.get(TOOL_CALL_SEQ_KEY);
         // 无请求上下文（定时任务/启动自愈）→ 一个链路头都不发，绝不伪造 ID（契约 §1.1）

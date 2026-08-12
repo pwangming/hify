@@ -44,6 +44,9 @@ class OutboundHttpClientTest {
                 "trace=" + ex.getRequestHeaders().getFirst("X-Trace-ID")
                         + ";rid=" + ex.getRequestHeaders().getFirst("X-Request-ID")
                         + ";seq=" + ex.getRequestHeaders().getFirst("X-Tool-Call-Sequence")));
+        server.createContext("/protocol", ex -> respond(ex, 200,
+                "upgrade=" + ex.getRequestHeaders().getFirst("Upgrade")
+                        + ";connection=" + ex.getRequestHeaders().getFirst("Connection")));
         server.createContext("/echo", ex -> {
             String reqBody = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
             respond(ex, 200, ex.getRequestMethod() + ":" + reqBody);
@@ -76,6 +79,18 @@ class OutboundHttpClientTest {
         OutboundResponse resp = client.send("GET", base + "/ok", Map.of(), null);
         assertEquals(200, resp.status());
         assertEquals("{\"weather\":\"晴\"}", resp.body());
+    }
+
+    /**
+     * 明文 http 目标不得携带 h2c 升级探测头。JDK 默认 HTTP_2，对 http:// 无法 ALPN 协商，
+     * 只能先发 {@code Upgrade: h2c} 试探——对面（uvicorn 等）不支持时会记一条 WARNING 再降级，
+     * 每次出站都白跑一轮且污染对方日志（2026-08-12 与外部 RAG 联调实测）。
+     */
+    @Test
+    void 明文http出站不发h2c升级探测头() {
+        OutboundResponse resp = client.send("GET", base + "/protocol", Map.of(), null);
+        assertEquals(200, resp.status());
+        assertEquals("upgrade=null;connection=null", resp.body());
     }
 
     @Test
