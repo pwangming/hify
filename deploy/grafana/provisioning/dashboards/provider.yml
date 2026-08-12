@@ -1,0 +1,17 @@
+# Grafana 看板加载器（2026-08-12 监控地基 P0）
+# 从容器内 /var/lib/grafana/dashboards 读 json（由 compose 挂载 deploy/grafana/dashboards）。
+apiVersion: 1
+
+providers:
+  - name: hify
+    orgId: 1
+    folder: Hify
+    type: file
+    disableDeletion: false
+    # 改 json 后自动重载，不用重启容器
+    updateIntervalSeconds: 30
+    # 同数据源：配置即代码，UI 改动不落盘，避免与文件不一致
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/dashboards
+      foldersFromFilesStructure: false

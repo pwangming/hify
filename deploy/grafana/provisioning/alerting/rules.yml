@@ -1,0 +1,221 @@
+# Hify 告警规则（2026-08-12 监控地基 P0，spec §4.4）
+#
+# 四条，就四条。笔记 §10.6 原则③：一天 50 条告警会被全部静音，那时你以为自己有监控、其实没有——
+# 告警疲劳比没有告警更危险。第五条候选（非长耗时接口 P95 > 500ms）本轮**故意不加**：
+# 没有基线数据，阈值只能靠猜；跑一周攒出基线再定。
+#
+# 通知渠道（钉钉/企业微信 webhook）不在本文件里：webhook URL 是密钥性质的东西，
+# 为它做 provisioning 要牵出 .env 变量与模板，收益不抵复杂度。在 Grafana UI 里
+# Alerting → Contact points 手工配一次即可（步骤见 docs/self-check.md「监控地基」一节）。
+# 没配通知时这四条规则照样会在 UI 里变 Firing——验收不依赖它。
+#
+# noDataState 一律 NoData（不是 Alerting）：监控栈刚启动、还没抓到数据的那个窗口里
+# 数据本来就是空的，设成 Alerting 会导致每次重启都误报一轮。
+
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: hify-p0
+    folder: Hify
+    interval: 1m
+    rules:
+      # ---------------------------------------------------------------------
+      # 1. server 不可达
+      # 口径说明：这条覆盖的是「抓不到指标」= 进程挂了 / 没起来 / 端口不通。
+      # 笔记原文还写了「容器重启」——那需要 cAdvisor，本轮没加（spec 决策 3）。
+      # 如实缩小口径，别让告警的名字承诺它做不到的事。
+      # ---------------------------------------------------------------------
+      - uid: hify-p0-server-down
+        title: hify-server 不可达
+        condition: B
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: hify-server 抓不到指标，可能已宕机
+          description: >-
+            Prometheus 连续 2 分钟抓不到 hify-server 的 /actuator/prometheus。
+            处理：docker compose --profile app ps 看容器状态；
+            docker compose logs --tail=200 hify-server 看退出原因；
+            若容器 healthy 但仍抓不到，检查 monitoring 网络（hify-server 必须挂着它）。
+        noDataState: NoData
+        execErrState: Error
+        isPaused: false
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: hify-prom
+            model:
+              refId: A
+              editorMode: code
+              expr: up{job="hify-server"}
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+          - refId: B
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              expression: A
+              datasource: { type: __expr__, uid: __expr__ }
+              conditions:
+                - type: query
+                  evaluator: { type: lt, params: [1] }
+                  operator: { type: and }
+                  query: { params: [A] }
+                  reducer: { type: last, params: [] }
+
+      # ---------------------------------------------------------------------
+      # 2. 5xx 错误率 > 1%
+      # 零流量时表达式是 0/0 = NaN，阈值判定为假 → 不触发。这是想要的行为：
+      # 半夜没人用的时候不该报警。
+      # ---------------------------------------------------------------------
+      - uid: hify-p0-5xx-rate
+        title: 5xx 错误率超过 1%
+        condition: B
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: 接口 5xx 错误率持续超过 1%
+          description: >-
+            处理：先看 Grafana「Hify 总览」panel ③ 定位是哪个 uri，
+            再用 panel ⑧（错误日志速率）确认时间点，
+            最后 docker compose logs hify-server | grep <traceId> 捞具体请求。
+        noDataState: NoData
+        execErrState: Error
+        isPaused: false
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: hify-prom
+            model:
+              refId: A
+              editorMode: code
+              expr: >-
+                sum(rate(http_server_requests_seconds_count{status=~"5.."}[5m]))
+                / sum(rate(http_server_requests_seconds_count[5m]))
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+          - refId: B
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              expression: A
+              datasource: { type: __expr__, uid: __expr__ }
+              conditions:
+                - type: query
+                  evaluator: { type: gt, params: [0.01] }
+                  operator: { type: and }
+                  query: { params: [A] }
+                  reducer: { type: last, params: [] }
+
+      # ---------------------------------------------------------------------
+      # 3. 宿主机磁盘 > 85%
+      # 单机部署最经典的死法。风险源全在同一块盘：PG 业务数据、文档原始文件 bytea、
+      # 向量与 HNSW 索引、llm_call_log 按月分区（只建不删，当前无保留期清理）。
+      # ---------------------------------------------------------------------
+      - uid: hify-p0-disk
+        title: 宿主机磁盘使用超过 85%
+        condition: B
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: 宿主机磁盘将满，写满即全站不可用
+          description: >-
+            处理：df -h / 与 docker system df 先看大头在哪。
+            若是 llm_call_log 分区表——按月分区让清理就是一句
+            drop table llm_call_log_YYYY_MM（先备份）；
+            若是文档与向量数据，则该加盘了。别等写满，PG 写不进去时整站是死的。
+        noDataState: NoData
+        execErrState: Error
+        isPaused: false
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: hify-prom
+            model:
+              refId: A
+              editorMode: code
+              # 按 device 去重、排掉虚拟文件系统，不锁定具体 mountpoint。
+              # 2026-08-12 实测踩过的坑：原本写 mountpoint="/host"，但 --path.rootfs=/host
+              # 会把 /host 前缀**剥掉**再上报，该表达式匹配不到任何序列——而匹配不到
+              # 不会报错，只会让这条告警**永远不触发**。这类「静默失效」正是本轮
+              # 「故意搞错」验收步骤要防的东西。
+              expr: >-
+                max by (device) (
+                  1 - node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs|ramfs|devtmpfs|iso9660|autofs|9p"}
+                  / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs|ramfs|devtmpfs|iso9660|autofs|9p"}
+                )
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+          - refId: B
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              expression: A
+              datasource: { type: __expr__, uid: __expr__ }
+              conditions:
+                - type: query
+                  evaluator: { type: gt, params: [0.85] }
+                  operator: { type: and }
+                  query: { params: [A] }
+                  reducer: { type: last, params: [] }
+
+      # ---------------------------------------------------------------------
+      # 4. 数据库连接池排队
+      # 阈值故意是 > 0 而不是某个百分比：pending 从 0 变 1 的那一刻用户还没感觉，
+      # 而半小时后请求就开始超时。这个提前量正是饱和度指标的全部价值（笔记 §10.3）。
+      # 池大小固定 20（application.yml，不随并发膨胀），所以 pending 出现 = 真的不够用了。
+      # ---------------------------------------------------------------------
+      - uid: hify-p0-hikari-pending
+        title: 数据库连接池出现排队
+        condition: B
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: HikariCP 有请求在排队等连接，距离池被占满不远了
+          description: >-
+            处理顺序（database-standards 与笔记 §5.1，注意 Redis 排第 4 不是第 1）：
+            ① 查是否有 @Transactional 里套了 LLM/外部 IO（本项目铁律，最常见的元凶）；
+            ② 查慢 SQL 与缺失索引；③ 消灭 N+1；④ 再考虑缓存；⑤ 最后才是调大池子。
+            一上来调大 maximum-pool-size 只是把问题推给 PostgreSQL。
+        noDataState: NoData
+        execErrState: Error
+        isPaused: false
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: hify-prom
+            model:
+              refId: A
+              editorMode: code
+              expr: hikaricp_connections_pending{pool="hify-pool"}
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+          - refId: B
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              expression: A
+              datasource: { type: __expr__, uid: __expr__ }
+              conditions:
+                - type: query
+                  evaluator: { type: gt, params: [0] }
+                  operator: { type: and }
+                  query: { params: [A] }
+                  reducer: { type: last, params: [] }

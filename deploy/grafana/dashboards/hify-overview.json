@@ -1,0 +1,366 @@
+{
+  "uid": "hify-overview",
+  "title": "Hify 总览",
+  "description": "监控地基 P0（2026-08-12）。四个黄金信号 + JVM + 宿主机资源。设计见 docs/superpowers/specs/2026-08-12-monitoring-p0-design.md",
+  "tags": ["hify", "p0"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": false,
+  "refresh": "30s",
+  "time": { "from": "now-6h", "to": "now" },
+  "templating": {
+    "list": [
+      {
+        "type": "constant",
+        "name": "LONG",
+        "label": "长耗时端点（正则）",
+        "description": "正常耗时就是 10~120 秒的三个端点：同步聊天、SSE 流式聊天、工作流运行。它们混进整体 P95 会让那个数字彻底失去意义，所以延迟类 panel 一律排除它们、由 panel「长耗时端点耗时」单独看。新增长耗时端点时只改这一处。",
+        "query": "/api/v1/conversation/messages.*|/api/v1/workflow/apps/.*/runs",
+        "current": {
+          "text": "/api/v1/conversation/messages.*|/api/v1/workflow/apps/.*/runs",
+          "value": "/api/v1/conversation/messages.*|/api/v1/workflow/apps/.*/runs"
+        },
+        "hide": 2,
+        "skipUrlSync": true
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "① 接口延迟 P50/P95/P99（不含长耗时端点）",
+      "description": "平均值让你安心，P99 让你看见真相。这里刻意排除了 $LONG 三个端点——它们正常就要 10~120 秒，混进来后 P95 是个几十秒的废数。正常水位应是几十毫秒级。",
+      "datasource": { "type": "prometheus", "uid": "hify-prom" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": { "drawStyle": "line", "lineWidth": 1, "fillOpacity": 0 }
+        },
+        "overrides": []
+      },
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["max"] } },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "hify-prom" },
+          "expr": "http_server_requests_seconds{quantile=\"0.5\",uri!~\"$LONG\"}",
+          "legendFormat": "P50 {{uri}}"
+        },
+        {
+          "refId": "B",
+          "datasource": { "type": "prometheus", "uid": "hify-prom" },
+          "expr": "http_server_requests_seconds{quantile=\"0.95\",uri!~\"$LONG\"}",
+          "legendFormat": "P95 {{uri}}"
+        },
+        {
+          "refId": "C",
+          "datasource": { "type": "prometheus", "uid": "hify-prom" },
+          "expr": "http_server_requests_seconds{quantile=\"0.99\",uri!~\"$LONG\"}",
+          "legendFormat": "P99 {{uri}}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "② 请求速率（按 uri）",
+      "description": "流量信号。知道正常水位，异常才有参照——没有基线的告警阈值都是拍脑袋。",
+      "datasource": { "type": "prometheus", "uid": "hify-prom" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "custom": { "drawStyle": "line", "lineWidth": 1, "fillOpacity": 10, "stacking": { "mode": "normal" } }
+        },
+        "overrides": []
+      },
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean"] } },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "hify-prom" },
+          "expr": "sum by (uri) (rate(http_server_requests_seconds_count[5m]))",
+          "legendFormat": "{{uri}}"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "③ 错误率（5xx / 4xx）",
+      "description": "错误信号。告警 #2 建在 5xx 这条上（> 1% 持续 5 分钟）。零流量时表达式是 0/0=NaN，不画线也不告警——半夜没人用不该报警。",
+      "datasource": { "type": "prometheus", "uid": "hify-prom" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "thresholdsStyle": { "mode": "line" }
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 0.01 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" } },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "hify-prom" },
+          "expr": "sum(rate(http_server_requests_seconds_count{status=~\"5..\"}[5m])) / sum(rate(http_server_requests_seconds_count[5m]))",
+          "legendFormat": "5xx 率"
+        },
+        {
+          "refId": "B",
+          "datasource": { "type": "prometheus", "uid": "hify-prom" },
+          "expr": "sum(rate(http_server_requests_seconds_count{status=~\"4..\"}[5m])) / sum(rate(http_server_requests_seconds_count[5m]))",
+          "legendFormat": "4xx 率"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "④ 长耗时端点耗时（LLM / 工作流）",
+      "description": "panel ① 排除掉的那三个端点单独看。这里的 P95 是几十秒才正常——它反映的是模型和工作流的耗时，不是本项目的性能问题。更细的分解（LLM 调用耗时、首 token 延迟）属 P1。",
+      "datasource": { "type": "prometheus", "uid": "hify-prom" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "fieldConfig": {
+        "defaults": { "unit": "s", "custom": { "drawStyle": "line", "lineWidth": 1, "fillOpacity": 0 } },
+        "overrides": []
+      },
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["max"] } },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "hify-prom" },
+          "expr": "http_server_requests_seconds{quantile=\"0.95\",uri=~\"$LONG\"}",
+          "legendFormat": "P95 {{uri}}"
+        },
+        {
+          "refId": "B",
+          "datasource": { "type": "prometheus", "uid": "hify-prom" },
+          "expr": "sum by (uri) (rate(http_server_requests_seconds_count{uri=~\"$LONG\"}[5m]))",
+          "legendFormat": "速率 {{uri}}",
+          "hide": false
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "⑤ JVM 堆使用",
+      "description": "老年代（G1 Old Gen）持续 > 堆上限 80% 且不随 GC 下降 → 内存泄漏或该扩容。这是 scaling-path 阶段 1 的触发条件之一，也是不装监控根本测不出来的两个数之一（另一个是 API P95）。",
+      "datasource": { "type": "prometheus", "uid": "hify-prom" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
+      "fieldConfig": {
+        "defaults": { "unit": "bytes", "custom": { "drawStyle": "line", "lineWidth": 1, "fillOpacity": 10 } },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "堆上限" },
+            "properties": [
+              { "id": "custom.lineStyle", "value": { "fill": "dash", "dash": [10, 10] } },
+              { "id": "custom.fillOpacity", "value": 0 },
+              { "id": "color", "value": { "mode": "fixed", "fixedColor": "red" } }
+            ]
+          }
+        ]
+      },
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["max"] } },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "hify-prom" },
+          "expr": "jvm_memory_used_bytes{area=\"heap\"}",
+          "legendFormat": "{{id}}"
+        },
+        {
+          "refId": "B",
+          "datasource": { "type": "prometheus", "uid": "hify-prom" },
+          "expr": "max(jvm_memory_max_bytes{area=\"heap\"})",
+          "legendFormat": "堆上限"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "⑥ GC 暂停",
+      "description": "Full GC 是「不报错、CPU 不高、但用户觉得卡」的头号元凶——每隔几分钟全世界停顿两秒，只有这张图能看见。危险信号：几分钟一次，或单次 > 1 秒。",
+      "datasource": { "type": "prometheus", "uid": "hify-prom" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
+      "fieldConfig": {
+        "defaults": { "unit": "s", "custom": { "drawStyle": "line", "lineWidth": 1, "fillOpacity": 0 } },
+        "overrides": [
+          {
+            "matcher": { "id": "byRegexp", "options": ".*次/秒.*" },
+            "properties": [
+              { "id": "unit", "value": "ops" },
+              { "id": "custom.axisPlacement", "value": "right" }
+            ]
+          }
+        ]
+      },
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["max"] } },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "hify-prom" },
+          "expr": "rate(jvm_gc_pause_seconds_sum[5m]) / rate(jvm_gc_pause_seconds_count[5m])",
+          "legendFormat": "平均暂停 {{action}}"
+        },
+        {
+          "refId": "B",
+          "datasource": { "type": "prometheus", "uid": "hify-prom" },
+          "expr": "jvm_gc_pause_seconds_max",
+          "legendFormat": "最大暂停 {{action}}"
+        },
+        {
+          "refId": "C",
+          "datasource": { "type": "prometheus", "uid": "hify-prom" },
+          "expr": "rate(jvm_gc_pause_seconds_count[5m])",
+          "legendFormat": "{{action}} 次/秒"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "⑦ ★ 数据库连接池（HikariCP）",
+      "description": "本项目最重要的饱和度指标。延迟和错误都是结果——等它们变差用户已经在受苦；pending 是原因，它从 0 变 1 的那一刻用户还没感觉，而半小时后请求就开始超时。这段提前量是这张图的全部价值。告警 #4 阈值故意定在 > 0，不是某个百分比。池大小固定 20（application.yml，不随并发膨胀）。",
+      "datasource": { "type": "prometheus", "uid": "hify-prom" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 24 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": { "drawStyle": "line", "lineWidth": 1, "fillOpacity": 0, "thresholdsStyle": { "mode": "line" } },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 1 }
+            ]
+          }
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "排队 pending" },
+            "properties": [{ "id": "custom.lineWidth", "value": 3 }, { "id": "color", "value": { "mode": "fixed", "fixedColor": "red" } }]
+          }
+        ]
+      },
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["max"] } },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "hify-prom" },
+          "expr": "hikaricp_connections_pending{pool=\"hify-pool\"}",
+          "legendFormat": "排队 pending"
+        },
+        {
+          "refId": "B",
+          "datasource": { "type": "prometheus", "uid": "hify-prom" },
+          "expr": "hikaricp_connections_active{pool=\"hify-pool\"}",
+          "legendFormat": "活跃"
+        },
+        {
+          "refId": "C",
+          "datasource": { "type": "prometheus", "uid": "hify-prom" },
+          "expr": "hikaricp_connections_idle{pool=\"hify-pool\"}",
+          "legendFormat": "空闲"
+        },
+        {
+          "refId": "D",
+          "datasource": { "type": "prometheus", "uid": "hify-prom" },
+          "expr": "rate(hikaricp_connections_timeout_total{pool=\"hify-pool\"}[5m])",
+          "legendFormat": "超时/秒"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "⑧ 错误日志速率",
+      "description": "把 ERROR 日志变成可告警的数字。日志本身无法用来告警——它是被动的，没人会在凌晨三点想起来去 grep。突增时配合 traceId 去 docker compose logs 里捞具体那一条。",
+      "datasource": { "type": "prometheus", "uid": "hify-prom" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 24 },
+      "fieldConfig": {
+        "defaults": { "unit": "ops", "min": 0, "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 20 } },
+        "overrides": []
+      },
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" } },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "hify-prom" },
+          "expr": "sum(rate(logback_events_total{level=\"error\"}[5m]))",
+          "legendFormat": "ERROR/秒"
+        },
+        {
+          "refId": "B",
+          "datasource": { "type": "prometheus", "uid": "hify-prom" },
+          "expr": "sum(rate(logback_events_total{level=\"warn\"}[5m]))",
+          "legendFormat": "WARN/秒"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "⑨ ★ 宿主机 磁盘 / 内存 / CPU",
+      "description": "磁盘是单机部署最经典的死法，也是唯一容器视角看不见的风险：PG 业务数据 + 文档原始文件 bytea（单文件上限 50MB）+ 向量与 HNSW 索引 + llm_call_log 按月分区（只建不删，当前无保留期清理）全在盘上。告警 #3 阈值 85%；真响了再决定是加盘还是加分区清理（按月分区让清理就是一句 drop table）。⚠️ 本地 Docker Desktop/WSL2 形态下，这里显示的是 Docker Desktop VM 的文件系统（Docker 卷所在处），不是 Windows 或 WSL Ubuntu 的盘——那正是数据真正落地的地方，所以是对的。生产（Linux VM 直跑 compose）看到的就是真宿主机。",
+      "datasource": { "type": "prometheus", "uid": "hify-prom" },
+      "gridPos": { "h": 9, "w": 24, "x": 0, "y": 32 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1,
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 5, "thresholdsStyle": { "mode": "line" } },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 0.85 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["last", "max"] } },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "hify-prom" },
+          "expr": "max by (device) (1 - node_filesystem_avail_bytes{fstype!~\"tmpfs|overlay|squashfs|ramfs|devtmpfs|iso9660|autofs|9p\"} / node_filesystem_size_bytes{fstype!~\"tmpfs|overlay|squashfs|ramfs|devtmpfs|iso9660|autofs|9p\"})",
+          "legendFormat": "磁盘 {{device}}"
+        },
+        {
+          "refId": "B",
+          "datasource": { "type": "prometheus", "uid": "hify-prom" },
+          "expr": "1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes",
+          "legendFormat": "内存"
+        },
+        {
+          "refId": "C",
+          "datasource": { "type": "prometheus", "uid": "hify-prom" },
+          "expr": "1 - avg(rate(node_cpu_seconds_total{mode=\"idle\"}[5m]))",
+          "legendFormat": "CPU"
+        }
+      ]
+    }
+  ]
+}
