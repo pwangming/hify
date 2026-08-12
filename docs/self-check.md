@@ -2032,3 +2032,145 @@ X-Tool-Call-Sequence:  2                     仅 Agent 工具调用时发；扁�
 → 出站层随机后缀（否——只能「可区分」不能「可定位」，评审指出）
 → **Agent 循环的局部变量**（对——那里天生知道是第几次调用，且随请求结束自然消失，
 既不泄漏也可定位）。**别为可有可无的信息引入需要管理的状态；状态放错层，清理逻辑就会长得很丑。**
+
+## 2026-08-12 外部 RAG 联调：出站 h2c 噪音修复 + 提示词主题守卫验证
+
+一次纯联调会话（起服务 → 排障 → 修一处真问题 → 验证提示词），产出一个代码修复与四条实证结论。
+跨服务排障全程靠**两侧日志逐条对齐**，没有猜。
+
+### 1. 起服务踩的两个环境坑（都不是代码问题）
+
+**① Docker CLI SIGBUS。** `docker` 任何子命令直接 `SIGBUS: bus error`。按 `docker-wsl-integration-breaks`
+的三步诊断确认是 `/mnt/wsl/docker-desktop` 挂载失效（Windows 侧进程活着、符号链接在、执行即崩），
+只能用户在 GUI 侧重启 Docker Desktop。**CLI 侧无解，别浪费时间试。**
+
+**② 白名单没进程。** 宿主机形态（`./start.sh`）下问菜谱报「目标地址禁止访问（内网/保留地址）」。
+根因不是代码，是**形态错配**：
+
+| | 宿主机形态 `./start.sh` | 容器形态 `--profile app` |
+|---|---|---|
+| 读 `deploy/.env` | **否**（那是 compose 的机制） | 是（`env_file`） |
+| `host.docker.internal` 解析 | 192.168.1.103（Windows 主机）→ **502** | `fdc4:f303:9324::254` → **通** |
+| 工具注册的 baseUrl | 对不上 | 正好对上 |
+
+工具 baseUrl 是 `http://host.docker.internal:8000`，为容器形态注册的。宿主机形态下白名单为空
+（实测 `/proc/<pid>/environ` 一个 `HIFY_*` 都没有）→ SSRF 拦截。**选容器形态零改动**，
+因为 `deploy/.env` 里那两行是上一轮配好的。
+
+> **教训**：报「禁止访问」时先分清是**白名单没配**还是**跑错形态**。查证顺序：
+> ① `grep 禁止访问` 定位到唯一来源 `SsrfValidator.java:46` → ② 查库里工具的 baseUrl →
+> ③ 查进程 environ 有没有白名单 → ④ 查那个 host 从**当前形态**能不能真的连通。
+
+### 2. 修复：明文 http 出站不再发 h2c 升级探测（`OutboundHttpClient`）
+
+**现象**：Python 侧每次收到请求都记一条 `WARNING uvicorn.error - Unsupported upgrade request.`，
+与 4 次出站调用**时间戳 1:1 对应**（每条都在出站开始后 10~20ms）。
+
+**根因**：`HttpClient.newBuilder()` 未设 `.version()`，JDK 默认 `HTTP_2`。对 `https://` 靠 ALPN
+静默协商无副作用；对 **`http://` 明文只能先发 `Upgrade: h2c` 试探**，对方不支持 → 记 WARNING → 降级重来。
+
+**坐实手段（一次性探针，跑完即删）**：手动 curl 带 `Upgrade: h2c` + `Connection: Upgrade, HTTP2-Settings`
+打对方 → 立刻复现同一条 WARNING。**先坐实再改代码**，避免"看着像"就动手。
+
+**修法**：`HttpRequest.Builder.version(HTTP_1_1)`，**只对 `http` scheme 生效**：
+
+```java
+if ("http".equalsIgnoreCase(scheme)) {
+    builder.version(HttpClient.Version.HTTP_1_1);
+}
+```
+
+**刻意放在 per-request 的 `HttpRequest.Builder` 上，不放构造函数里的 `HttpClient` 上**——
+客户端是全局共享的，在那里降级会把所有 https 出站（各家 LLM API、自定义工具）一起拽下来，
+而 https 上 HTTP/2 是有收益且无此噪音的。
+
+**测试（TDD 先红后绿）**：`明文http出站不发h2c升级探测头`，用测试内真实 `HttpServer` 回显
+`Upgrade`/`Connection` 请求头断言。改前 `expected: <upgrade=null;connection=null> but was:
+<upgrade=h2c;connection=Upgrade, HTTP2-Settings>`——**失败信息本身就是现象的精确复现**。
+改后 17/17，全量回归 **750/0/0**。
+
+**容器重建后实测**：新增 95 行 Python 日志，**WARNING 零条**（改前每次出站必有一条）。
+
+### 3. 对方日志的 contextvar 串台（Python 侧，已由对方修复）
+
+`uvicorn.access` 行的 `trace_id`/`request_id`/`path` 与 message 内容对不上：
+message 写 `/v1/queries`、上下文却是上一个请求的 `-1` 和 `/v1/searches`；同一 TCP 连接
+（`127.0.0.1:60202`）复用时最明显。**根因**：access 日志由 uvicorn 在 ASGI 中间件**外层**打印，
+业务 contextvar 此时已 reset 或已被下一请求覆盖。
+
+**判据（可复用）**：**同一个 `request_id` 名下是否出现多个 `path`**——串台的本质是上下文跨请求泄漏，
+一个 id 挂上两个 path 就是铁证。修复后四个 id 各自恰好一个 path。
+
+对方修法是让 access 行干脆不带这些字段。**验证没有损失排障能力**：业务行（`recipe_service.*` /
+`rag_modules.*` / `main`）上下文全在，8~19 行一条不落挂在正确 id 下；剩余无 `trace_id` 的 20 行
+全是启动期日志（本就不属于任何请求）——与我方「无请求上下文就一个 ID 都不发」同一原则。
+**带错的上下文比不带更危险**，因为你会照着它去查错的链路。
+
+### 4. 工具名被 `sanitizeName` 洗成 `python`（已归档，本轮不改）
+
+`ToolRegistry.sanitizeName()`（`ToolRegistry.java:177`）把非 `[A-Za-z0-9_]` 换下划线、压缩、去头尾：
+
+```
+'菜谱 python 知识库'  →  'python'
+   → 模型看到 python__searchRecipes / python__askRecipe
+```
+
+**中文工具名会被整体洗掉**，只剩其中夹带的英文单词。模型眼里这是个叫 "python" 的工具——
+上一轮记录的「脱离角色去写 Python 代码」，根源很可能就在这里。**函数名是模型选工具的首要依据，
+提示词盖不过一个误导性的名字。** 已改注册名为 `recipe_kb`。
+
+**为什么只归档不改**：给 `sanitizeName` 加兜底（洗完为空/过短退回 `tool_<id>`）会**改变已注册工具的函数名**，
+模型看到的东西变了，得重新验一轮行为。**约定：OpenAPI/MCP 工具名一律用英文。**
+真要修，得连带在 admin 注册页做实时预览（让人在提交前就看见模型将看到的名字），是独立小轮。
+
+### 5. 系统提示词四条约束：逐条实证
+
+用户原话想写「以 RAG 返回的为主，如果 RAG 没有返回**再调用大模型**」。**这句有硬伤**：
+「再调用大模型」这个动作不存在——模型本身就是那个大模型，它手里只有两个函数。这句要么被忽略，
+要么被理解成"去调那个返回完整答案的"（`askRecipe`），**正好是想避免的**。改为点名函数的写法后：
+
+| 约束 | 验证方式 | 结果 |
+|---|---|---|
+| 无关问题不调工具 | 问「今天天气怎么样」 | Python 日志**一行没涨**、Hify 出站无新增，2.5s 答完 |
+| 禁用 `askRecipe` | 问「宫保鸡丁怎么做」 | 只有 `/v1/searches` 162ms，**`/v1/queries` 彻底消失** |
+| 检索不到不编造 | 问「惠林顿牛排怎么做」 | 如实说没有 + 给替代方案，**只检索 1 次不反复重试** |
+| 只依据检索结果作答 | 同「宫保鸡丁」 | 主动说明「只收录了食材与用量，**详细操作步骤暂未收录**」 |
+
+**后两条是"硬考"过关，不是走过场**：
+- 惠林顿牛排**检索并非空手而归**——RRF 合并出 9 个文档（向量 5 + BM25 5）。模型手里有一堆看着相关的
+  结果却判定不相关，比"返回空所以说没有"难得多。
+- 宫保鸡丁是模型自己能背出做法的国民菜，它**忍住没补步骤**，如实交代知识库缺什么。
+  「乐于助人」的本能在这里最容易翻车。副产品：**顺带发现知识库里这条文档本身步骤不全**。
+
+**成本对比（同一问题类型）**：
+
+```
+改前：searches 472ms + queries 8769ms  ≈ 9.2s，两次 LLM（Hify 一次 + RAG 内部一次）
+改后：searches 162ms                    ≈ 0.16s，一次 LLM
+```
+
+`/v1/queries` 会让外部 RAG 自己再调一次 DeepSeek，在 Hify 里等于 **LLM 套 LLM**：多付一次钱、
+多等 8 秒，答案还要再喂给 Hify 的模型重写一遍。**注册多操作的 OpenAPI 工具时，
+要在提示词里明确哪个该用、哪个禁用**——否则模型两轮之间的选择会飘。
+
+> 硬约束方案（本轮未采用）：重新提交只含 `/v1/searches` 的 spec，模型就没得选。
+> 注意 per-app 工具配置是**整个工具**级别的（`app_tool_rel` 只有 `app_id`+`tool_id`），
+> **没法单独关掉某一个操作**，所以要么改 spec 要么靠提示词，没有第三条路。
+
+### 6. 方法论
+
+**① 跨服务排障，两侧日志逐条对齐，别猜。** 本轮每个结论都有两侧证据：h2c 是"出站时刻 vs WARNING 时刻
+1:1"、串台是"一个 id 挂几个 path"、提示词生效是"对面日志一行没涨"。**"对面日志没有新增"
+是一个极强的阴性证据**，比读代码推断可靠得多。
+
+**② 对比日志先对时区。** Python 打 UTC 带 `+00:00`，Hify 打本地时间**且不带偏移标识**，差 8 小时。
+对齐时间戳前先换算，否则会得出"两边对不上"的错误结论。
+
+**③ 探活要用对方真实的健康路径。** 我探 `/health` 和 `/` 都拿到 404，还在对方日志里留下两条
+`request.failed` WARNING——**排障时先看对方 `openapi.json`**（这个服务是 `/v1/liveness-checks`
+和 `/v1/readiness-checks`）。且要验 **readiness 而非 liveness**：上一轮踩过"HTTP 通但状态停在
+FAILED（没 export `RECIPE_RAG_API_KEY`）"。
+
+**④ 用户的提示词写法要按"模型实际能做什么"来校对。** 「再调用大模型」这类表述在人看来通顺，
+但模型的动作空间里没有这一项。**写约束前先列清楚模型手里到底有哪几个函数、分别叫什么名字**——
+这也是发现 `python__` 前缀问题的契机。
