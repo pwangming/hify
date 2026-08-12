@@ -91,7 +91,7 @@
       "id": 3,
       "type": "timeseries",
       "title": "③ 错误率（5xx / 4xx）",
-      "description": "错误信号。告警 #2 建在 5xx 这条上（> 1% 持续 5 分钟）。零流量时表达式是 0/0=NaN，不画线也不告警——半夜没人用不该报警。",
+      "description": "错误信号。告警 #2 建在 5xx 这条上（> 1% 持续 5 分钟）。分子的 or vector(0) 是必需的：一次 5xx 都没发生过时 status=~\"5..\" 匹配不到任何序列，没有兜底就整条线消失（看起来像图表坏了），而不是画一条平的 0。分母不兜底——零流量时整体为空、不画线，那是真没请求。",
       "datasource": { "type": "prometheus", "uid": "hify-prom" },
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
       "fieldConfig": {
@@ -119,13 +119,13 @@
         {
           "refId": "A",
           "datasource": { "type": "prometheus", "uid": "hify-prom" },
-          "expr": "sum(rate(http_server_requests_seconds_count{status=~\"5..\"}[5m])) / sum(rate(http_server_requests_seconds_count[5m]))",
+          "expr": "(sum(rate(http_server_requests_seconds_count{status=~\"5..\"}[5m])) or vector(0)) / sum(rate(http_server_requests_seconds_count[5m]))",
           "legendFormat": "5xx 率"
         },
         {
           "refId": "B",
           "datasource": { "type": "prometheus", "uid": "hify-prom" },
-          "expr": "sum(rate(http_server_requests_seconds_count{status=~\"4..\"}[5m])) / sum(rate(http_server_requests_seconds_count[5m]))",
+          "expr": "(sum(rate(http_server_requests_seconds_count{status=~\"4..\"}[5m])) or vector(0)) / sum(rate(http_server_requests_seconds_count[5m]))",
           "legendFormat": "4xx 率"
         }
       ]

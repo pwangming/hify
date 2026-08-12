@@ -70,8 +70,14 @@ groups:
 
       # ---------------------------------------------------------------------
       # 2. 5xx 错误率 > 1%
-      # 零流量时表达式是 0/0 = NaN，阈值判定为假 → 不触发。这是想要的行为：
-      # 半夜没人用的时候不该报警。
+      #
+      # 分子的 `or vector(0)` 不是可有可无的（2026-08-12 实测踩到）：一次 5xx 都没发生过时，
+      # status=~"5.." **匹配不到任何序列**，sum() 返回空向量，整个除法结果为空 → 规则常年
+      # health=nodata。功能上它仍能在真出 5xx 时触发（那时序列就有了），但一条长期挂着
+      # nodata 的规则会让人分不清「规则坏了」和「没有错误」——而这正是告警可信度的来源。
+      # 补上兜底后：有流量无错误 = 0，真有错误 = 真实比率。
+      #
+      # 分母不兜底：零流量时整体为空 → NoData 不告警，这是想要的（半夜没人用不该报警）。
       # ---------------------------------------------------------------------
       - uid: hify-p0-5xx-rate
         title: 5xx 错误率超过 1%
@@ -96,7 +102,7 @@ groups:
               refId: A
               editorMode: code
               expr: >-
-                sum(rate(http_server_requests_seconds_count{status=~"5.."}[5m]))
+                (sum(rate(http_server_requests_seconds_count{status=~"5.."}[5m])) or vector(0))
                 / sum(rate(http_server_requests_seconds_count[5m]))
               instant: true
               intervalMs: 1000
