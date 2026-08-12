@@ -2174,3 +2174,118 @@ FAILED（没 export `RECIPE_RAG_API_KEY`）"。
 **④ 用户的提示词写法要按"模型实际能做什么"来校对。** 「再调用大模型」这类表述在人看来通顺，
 但模型的动作空间里没有这一项。**写约束前先列清楚模型手里到底有哪几个函数、分别叫什么名字**——
 这也是发现 `python__` 前缀问题的契机。
+
+---
+
+## 监控地基 P0（指标 + 看板 + 告警）—— 2026-08-12
+
+对应改动：`server/pom.xml`（micrometer-registry-prometheus）、`application.yml`（`management` 段）、
+`deploy/nginx/nginx.conf`（deny `/actuator/`）、`docker-compose.yml`（三个监控容器 + `monitoring` 网络）、
+`deploy/prometheus/`、`deploy/grafana/`。设计见
+`docs/superpowers/specs/2026-08-12-monitoring-p0-design.md`。
+
+> **先记住这一节要防的东西**：监控最危险的失效不是"报错"，而是**静默失效**——
+> 表达式匹配不到序列不会报错，只会让图表空白、告警永不触发。所以每一条自检都要
+> **看到具体的数**，"没报错"不算过。
+
+### 自动化自检（首选）
+
+```bash
+mvn -f server/pom.xml test -Dtest=PrometheusEndpointTest
+```
+
+正确输出：`Tests run: 3, Failures: 0, Errors: 0`。
+守的是三件事：端点还在、百分位真配上了（带 `quantile=` 标签）、危险端点没被顺手开出去。
+
+**红灯**：`Could not find a valid Docker environment` → 不是代码问题，是 Docker Desktop 挂了
+（本测试连真库，因为 HikariCP 指标要连接池真正建立才注册）。修法见本文档"Docker 集成失效"相关记录。
+
+### 起监控栈
+
+```bash
+make mon-up                 # = docker compose --profile app --profile monitoring up -d --build
+make mon-ps
+```
+
+正确输出：**七个容器**，STATUS 全是 `Up ... (healthy)`：
+`hify-nginx / hify-server / hify-sandbox / hify-postgres / hify-prometheus / hify-grafana / hify-node-exporter`。
+
+访问（都只绑 `127.0.0.1`，远程机器要 SSH 隧道，见 README）：
+Grafana `http://127.0.0.1:3000`（admin / `$GRAFANA_ADMIN_PASSWORD`，默认 `admin`）、
+Prometheus `http://127.0.0.1:9090`。
+
+### 运行时自检（七项，逐条看数）
+
+| # | 想确认什么 | 命令 | 正确输出 | 红灯 |
+|---|---|---|---|---|
+| 1 | 端点真的导出了 | `curl -s localhost:8080/actuator/prometheus \| grep hikaricp_connections_pending` | 有一行带数值 | 404 或无输出 → 依赖或 `exposure` 没配上 |
+| 2 | 两个 target 都在被抓 | `curl -s 'http://127.0.0.1:9090/api/v1/targets?state=active' \| grep -o '"health":"[a-z]*"'` | 两个 `"up"` | `hify-server` 是 down → 多半是 compose 里 `hify-server` 忘了挂 `monitoring` 网络（`lastError` 会写 `lookup hify-server`） |
+| 3 | **P95 是毫秒级**（排除式生效） | Grafana panel ① | 几十毫秒 | **几十秒 → `$LONG` 排除式没生效，这一轮的核心价值就没了，必须修** |
+| 4 | 长耗时端点单独可见 | Grafana panel ④ | 三个 uri：`/api/v1/conversation/messages`、`.../messages/stream`、`/api/v1/workflow/apps/{appId}/runs` | 少于三个 → 正则漏了一个（注意 workflow 那条上报的是 **uri 模板** `{appId}`，不是真实 id） |
+| 5 | **磁盘指标有数** | Grafana panel ⑨ | 磁盘/内存/CPU 三条线都有值 | 空白 → 见下方"磁盘这一条最容易假绿" |
+| 6 | 四条告警都在正常评估 | `curl -s -u admin:$GRAFANA_ADMIN_PASSWORD http://127.0.0.1:3000/api/prometheus/grafana/api/v1/rules` | 四条全部 `state=inactive` 且 **`health=ok`** | 某条 `health=nodata` → 它的表达式匹配不到序列，**等于这条告警不存在** |
+| 7 | nginx 挡住了指标端点 | `curl -sk -o /dev/null -w '%{http_code}\n' https://localhost/actuator/health` 与 `.../api/v1/health` | 前者 **403**，后者 **200** | 前者 200 → deny 没生效；**后者不是 200 → deny 块误伤了正常 API**（加这条规则唯一的真实风险） |
+
+### ⚠️ 磁盘这一条最容易假绿
+
+两个已经踩过的坑，都会让磁盘告警**静默失效**（不报错、永不触发）：
+
+1. **别用 `mountpoint="/host"`**。`--path.rootfs=/host` 会把 `/host` 前缀**剥掉**再上报，
+   写成 `/host` 匹配不到任何序列。当前用的是按 `device` 去重 + 排掉虚拟文件系统的写法。
+2. **本地别拿 `df -h /` 去对**。Docker Desktop / WSL2 下 node_exporter 看到的是
+   **Docker Desktop VM** 的文件系统（`/dev/sdf`、`/dev/sdg`），不是 Windows 的盘、
+   也不是 WSL Ubuntu 的 `/`（`/dev/sdd`）。**这不是 bug**——Docker 卷（PG 数据、文档、向量）
+   真正落地就在那个 VM 里，监控它才是对的。生产（Linux VM 直跑 compose）看到的就是真宿主机。
+
+验证磁盘表达式真的有数（应返回 2 条以上序列并带百分比）：
+
+```bash
+curl -s --data-urlencode 'query=max by (device) (1 - node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs|ramfs|devtmpfs|iso9660|autofs|9p"} / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs|ramfs|devtmpfs|iso9660|autofs|9p"})' \
+  'http://127.0.0.1:9090/api/v1/query'
+```
+
+### 故意搞错（确认整条监控链路真的活着）
+
+**这是本节最重要的一步。前七项全绿也可能是自欺**——比如指标其实来自某个残留进程，
+或告警规则根本不会触发。这一步同时证明两件事：**指标真来自这个进程** + **告警链路真会响**。
+
+```bash
+# ① 把 application.yml 的 exposure 里的 prometheus 删掉：
+#    include: health,info,prometheus,metrics  →  include: health,info,metrics
+# ② 重打包 + 换进程（⚠️ 不是 docker restart！配置在 jar 里，必须重新 build）
+docker compose --profile app up -d --build hify-server
+```
+
+应依次观察到（实测时序）：
+
+| 时刻 | 现象 | 怎么看 |
+|---|---|---|
+| 约 15 秒内 | Prometheus target 变 **down**，`lastError` = `server returned HTTP status 404` | `http://127.0.0.1:9090/targets` |
+| 约 2~3 分钟后 | 告警「hify-server 不可达」变 **firing** | Grafana → Alerting → Alert rules |
+| 同时 | 「数据库连接池出现排队」变 `health=nodata` | 指标源没了，符合预期 |
+
+然后**改回去、再 `docker compose --profile app up -d --build hify-server`**，
+target 恢复 UP、告警回到 `inactive`、四条规则回到 `health=ok`。
+
+> **红灯**：改坏了 target 却仍然 UP —— 说明抓的**不是这个进程**（可能宿主机上还跑着一个旧 server），
+> 整套监控是假的，必须查清楚再往下走。
+
+### 通知渠道（钉钉 / 企业微信）—— 可选，不影响验收
+
+告警规则入库了，**通知渠道没有**（webhook URL 是密钥性质的东西，为它做 provisioning 不划算）。
+拿到机器人 URL 后在 Grafana UI 配一次：
+
+1. Alerting → **Contact points** → Add contact point → 类型选 **Webhook** → 填机器人 URL
+2. Alerting → **Notification policies** → 把默认策略的 contact point 改成刚建的那个
+3. 在 contact point 页面点 **Test** 验证能收到消息
+
+没配之前，四条告警照样会在 Grafana UI 里变 Firing —— 上面的"故意搞错"验收不依赖它。
+
+### 这一轮明确没做的（别以为漏了）
+
+- **七个业务指标**（LLM 调用耗时、首 token 延迟、供应商 429、bulkhead 余量、文档积压、
+  running 工作流、配额拒绝）—— P1。先跑一周攒基线，否则阈值只能拍脑袋。
+- **resilience4j 的熔断器/信号量指标**：依赖在 classpath 上但**不生效**，
+  因为 `ResilienceBundle` 是手工建实例、不走 Resilience4j 的 Registry，Spring Boot 自动绑定看不见。修法属 P1。
+- **第 5 条告警**（非长耗时接口 P95 > 500ms）：没有基线，阈值只能猜。
+- ELK/Loki、Jaeger/Zipkin、cAdvisor、PagerDuty —— 单体不需要，见笔记 §11.7。

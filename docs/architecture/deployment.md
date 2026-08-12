@@ -24,7 +24,7 @@
                        └─────────────────┘
 ```
 
-4 个容器，跑在一台 4C/16G 的虚拟机上，由 `docker-compose.yml` 编排。
+4 个容器（+ 3 个可选监控容器，见下表），跑在一台 4C/16G 的虚拟机上，由 `docker-compose.yml` 编排。
 只有 nginx 对外发布端口；其余组件在内部 network，靠服务名互相寻址。
 
 | 容器 | 镜像 | 职责 | 资源限制 |
@@ -33,6 +33,18 @@
 | hify-server | 自构建（JRE 21） | 全部业务逻辑（十个模块）；Flyway 启动迁移；Caffeine 进程内缓存；Actuator 健康检查 | 2C / 6G（堆 4G） |
 | sandbox | 自建（python slim） | 工作流代码节点 / Agent 代码工具的 Python 执行；**唯一不可信代码场所** | 1C / 1G，强制 |
 | postgres | pgvector/pgvector:pg16 | 业务数据（应用/会话/用量/用户）+ 知识库向量（chunk 元数据与 embedding 同表，HNSW 索引） | 1.5C / 6G |
+
+监控栈（**profile `monitoring`，可选**，2026-08-12 落地；`make mon-up` 起全套+监控）：
+
+| 容器 | 镜像 | 职责 | 资源限制 |
+|---|---|---|---|
+| prometheus | prom/prometheus:v3.5.0 | 抓 `hify-server:8080/actuator/prometheus` 与 `node-exporter:9100`，30 天保留；只绑 `127.0.0.1:9090` | 1G |
+| grafana | grafana/grafana:11.6.1 | 看板（9 panel）与告警（4 条），数据源/看板/规则全部走 provisioning 文件入库；只绑 `127.0.0.1:3000` | 512M |
+| node-exporter | prom/node-exporter:v1.9.1 | 宿主机磁盘/内存/CPU。**磁盘是单机部署最经典的死法，也是容器视角唯一看不见的风险** | 128M |
+
+监控栈单独挂一张 `monitoring` 网络（`hify-server` 追加挂它），**够不到 postgres 与 sandbox**。
+监控栈依赖全套形态：Prometheus 抓的是容器里的 server，宿主机开发形态下抓不到（预期行为，
+那时直接看 `http://localhost:8080/actuator/prometheus` 原始文本即可）。
 
 ## 2. 每个组件的职责边界
 
@@ -92,14 +104,24 @@
 | 已知的良性告警 | 启动后首次异步请求会打一条 `RequestMappingHandlerAdapter` 的 `SimpleAsyncTaskExecutor ... not suitable for production use`。**已实测确认是噪音，无需处理**：唯一的异步端点返回 `Flux`，走 `ReactiveTypeHandler` 而不经过该执行器；全仓库无 `Callable`/`DeferredResult`/`WebAsyncTask` 端点。证据与复测方法见 `docs/self-check.md` 的 2026-08-11 一节。**新增 `Callable` 返回值端点时该结论失效，届时需配 `WebMvcConfigurer`。** |
 | 备份 | host crontab：`pg_dump` 每日一次（业务+向量一份搞定），保留 14 天，**每月做一次恢复演练**；脚本与恢复 runbook 见 `deploy/backup/`（随 make package 分发） |
 | 日志分区 | `llm_call_log` / `workflow_node_run` 建表即按月分区；应用内 Maintainer 启动时及每月 1 日自动补建未来 3 个月（2026-07 实证：drop 空分区→重启→自动重建。实验同时抓出并修掉会话时区漂移 bug，边界现锚定北京时间零点，见 database-standards §分区运维）。清理 = 手动 drop 旧分区；当前无自动清理，等数据量需要清理时再定保留口径 |
-| 监控 | 一期从简：Actuator + healthcheck + 日志。预留 `/actuator/prometheus`，需要看板时加 Prometheus+Grafana 两个容器即可 |
+| 监控 | **已落地（2026-08-12，P0）**：server 导出 `/actuator/prometheus`（HTTP 带 P50/P95/P99、JVM/GC、HikariCP、logback），Prometheus 抓取 + Grafana 看板（9 panel）+ **四条**告警（server 不可达 / 5xx>1% / 磁盘>85% / 连接池排队）。三个监控容器在独立 profile `monitoring`（`make mon-up`），Grafana 与 Prometheus 只绑 `127.0.0.1`，远程用 SSH 隧道。**一条必守的坑**：`/api/v1/conversation/messages`、`.../messages/stream`、`/api/v1/workflow/apps/{appId}/runs` 正常耗时就是 10~120 秒，延迟看板与告警必须把它们排除（看板级 `$LONG` 变量只定义一处），否则整体 P95 是个废数。**留账（P1）**：七个业务指标未埋；resilience4j 的熔断/信号量指标虽有依赖但**不生效**（`ResilienceBundle` 手工建实例、不走 Resilience4j Registry，Boot 自动绑定看不见）。设计与验收见 `docs/superpowers/specs/2026-08-12-monitoring-p0-design.md` 与 `docs/self-check.md` |
 | 发布 | `docker compose pull && docker compose up -d`（server 优雅停机兜底）；镜像 tag 用 git sha，可秒回滚 |
 | 跨服务排障 | 用户报障给 traceId（前端在系统级错误里展示、SSE 错误负载与响应头 `X-Trace-Id` 也带）→ `docker compose logs hify-server \| grep <traceId>` 看本侧全过程；其中「出站 … requestId=`<traceId>-<n>`」行给出外部服务侧的 ID，拿它去对方日志 grep 定位那一次调用。**请求超时/连不上时对方的 ID 拿不到，只能靠我们主动下发的这个**——契约与三个链路头的完整定义见 `docs/trace-contract-for-external-services.md` |
 
 ## 5. 网络与安全边界
 
-- 三个 compose network：`frontend`（nginx↔server）、`backend`（server↔postgres）、
-  `sandbox-net`（server↔sandbox，且 sandbox 无外网路由）。postgres/sandbox 均不发布宿主机端口。
+- 四个 compose network：`frontend`（nginx↔server）、`backend`（server↔postgres）、
+  `sandbox-net`（server↔sandbox，且 sandbox 无外网路由）、
+  `monitoring`（server↔prometheus↔grafana↔node-exporter，2026-08-12 加）。
+  postgres/sandbox 均不发布宿主机端口。
+- **监控栈单独一张网而不是塞进 `backend`**：塞进去 Prometheus 就同时能连 postgres。
+  当前监控栈只见 `hify-server`，够不到 postgres 与 sandbox。
+- **Prometheus 与 Grafana 只绑 `127.0.0.1`**（前者无鉴权、后者默认弱口令 admin），
+  远程机器经 SSH 隧道访问，不经 nginx 暴露。
+- **`/actuator/` 在 nginx 显式 `deny all`**——纵深防御而非补洞：nginx 本就只代理
+  `/api/` 与 `/v1/`，但 `/actuator/**` 在 `SecurityConfig` 里是 `permitAll`，
+  哪天有人放宽 `proxy_pass` 范围就会静默把无鉴权端点带出去。指标由 Prometheus
+  走 `monitoring` 内网直抓，不经过 nginx。
 - 出网方向：仅 server 可出网——LLM 供应商域名 + HTTP 节点/OpenAPI 工具/MCP 的业务目标
   （后者无法静态白名单，由下条应用层防护管控）；其余容器禁出网。
 - **SSRF 防护（HTTP 请求节点、OpenAPI 自定义工具、MCP 连接共用一套）**：

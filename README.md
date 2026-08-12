@@ -114,6 +114,39 @@ make app-down    # 停全套（数据卷保留）
 
 ⚠️ `down -v` 会连数据卷一起删（数据库清空），日常永远不要带 `-v`。
 
+### 5. 监控栈（可选，profile `monitoring`）
+
+在全套形态之上再加 Prometheus / Grafana / node_exporter 三个容器。
+
+```bash
+make mon-up      # = docker compose --profile app --profile monitoring up -d --build（7 容器）
+make mon-ps      # 等 7 个容器全部 healthy
+make mon-down    # 只停监控栈（数据卷保留）
+```
+
+| 服务 | 地址 | 账号 |
+|---|---|---|
+| Grafana（看板 + 告警） | http://127.0.0.1:3000 | `admin` / `$GRAFANA_ADMIN_PASSWORD`（默认 `admin`） |
+| Prometheus（原始指标、target 状态） | http://127.0.0.1:9090 | 无 |
+
+**两者都只绑 `127.0.0.1`**——Prometheus 无鉴权、Grafana 默认弱口令，绝不能对内网/公网开放。
+部署在远程 VM 上时用 SSH 隧道从本机访问：
+
+```bash
+ssh -L 3000:127.0.0.1:3000 -L 9090:127.0.0.1:9090 <user>@<host>
+```
+
+`GRAFANA_ADMIN_PASSWORD` 放**仓库根目录的 `.env`**（不是 `deploy/.env`）——它由 compose 的
+变量替换消费，和 `POSTGRES_PASSWORD` 同一机制。特意不走 `env_file: deploy/.env`：
+那份含 JWT 密钥与供应商加密主密钥，整份注进第三方镜像没必要。
+
+> **监控栈依赖全套形态**：Prometheus 抓的是容器里的 `hify-server`。
+> 日常开发形态（server 跑宿主机）下这个 target 会是 DOWN，**这是预期行为**——
+> 那时想看指标直接开 `http://localhost:8080/actuator/prometheus` 看原始文本即可。
+
+验收清单（含"故意搞错"的反向验证）见 `docs/self-check.md`「监控地基 P0」一节；
+设计取舍见 `docs/superpowers/specs/2026-08-12-monitoring-p0-design.md`。
+
 ---
 
 ## 常用命令（Makefile）
@@ -127,6 +160,9 @@ make app-down    # 停全套（数据卷保留）
 | `make app-up` | 全套容器 | 构建镜像并拉起 4 容器（= `docker compose --profile app up -d --build`） |
 | `make app-down` | 全套容器 | 停止全套（数据卷保留） |
 | `make app-ps` | 全套容器 | 查看 4 容器状态 |
+| `make mon-up` | 全套 + 监控 | 再加 Prometheus / Grafana / node_exporter（= 加 `--profile monitoring`） |
+| `make mon-down` | 全套 + 监控 | 只停监控栈（数据卷保留） |
+| `make mon-ps` | 全套 + 监控 | 查看 7 容器状态 |
 | `make build` | — | 构建后端 jar + 前端 dist |
 | `make clean` | — | 清理构建产物（`server/target`、`web/dist`、`dist`） |
 | `make package` | — | 打包可分发 `dist/hify-<版本>.tar.gz`（jar + 前端产物 + 部署配置**白名单**——真实 `.env` 与 TLS 私钥绝不进包） |
