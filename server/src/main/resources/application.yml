@@ -68,12 +68,25 @@ spring:
 server:
   shutdown: graceful
 
-# 暴露健康检查端点，便于冒烟验证启动是否成功
+# Actuator：健康检查（compose healthcheck 用）+ Prometheus 指标导出（2026-08-12 监控地基 P0，
+# 设计见 docs/superpowers/specs/2026-08-12-monitoring-p0-design.md）。
+# ⚠️ /actuator/** 在 SecurityConfig 里是 permitAll——这里开出去的端点**都是无鉴权的**。
+# 所以只开这四个；env / configprops（泄露配置与密钥名）、heapdump（可被拖走内存快照）、
+# loggers（可被改运行时日志级别）一律不开。
+# 对外可达性：nginx 不代理 /actuator/ 且已显式 deny；Prometheus 走 monitoring 内网直抓。
 management:
   endpoints:
     web:
       exposure:
-        include: health,info
+        include: health,info,prometheus,metrics
+  metrics:
+    distribution:
+      percentiles:
+        # 应用侧预计算百分位（spec 决策 7）。单实例部署不需要跨实例聚合，而跨实例聚合正是
+        # percentiles-histogram 唯一的好处；预计算每个 uri 只多 3 条时间序列，histogram 是几十条 bucket。
+        # ⚠️ 上多副本时必须改成 percentiles-histogram，否则各实例的 P95 无法合并成全局 P95
+        #    （百分位不可平均——这是最常见的监控错误之一）。
+        http.server.requests: 0.5, 0.95, 0.99
 
 # 日志：纯文本 pattern + traceId（deployment.md 拍板）。容器 json-file driver 负责落盘与滚动，
 # server 内只需把 stdout 格式定好；%X{traceId} 取自 TraceIdFilter 写入 MDC 的值，
