@@ -4,7 +4,11 @@
 
 -- ① app 的公开随机标识。gen_random_uuid() 是 PostgreSQL 13+ 内建函数，不需要 pgcrypto
 --    （V1__init_extensions.sql 只启用了 vector），去掉横线得 32 位十六进制、122 位熵。
-alter table app add column app_key text;
+--
+--    ⚠️ 值由 DB default 生成，不在 Java 里生成——这是刻意的：它是「每行都必须有」的不变量，
+--    不是业务决策。放 default 意味着任何插入路径（service、测试直插、手工 SQL、将来的新代码）
+--    都不可能产出没有标识的行；放在 Java 里则每个插入点都得记得写，漏一个就是 NOT NULL 违约。
+alter table app add column app_key text default replace(gen_random_uuid()::text, '-', '');
 update app set app_key = replace(gen_random_uuid()::text, '-', '') where app_key is null;
 alter table app alter column app_key set not null;
 
@@ -39,7 +43,8 @@ create index app_api_key_app_idx on app_api_key (app_id) where deleted = false;
 
 -- ③ 运行实例的对外标识。api-standards.md §4：对外 API 只出现随机标识，禁止暴露自增主键
 --    （database-standards.md §1.3，防枚举遍历）。
-alter table workflow_run add column external_id text;
+-- 同 ①：值由 DB default 生成，不依赖任何 Java 插入点记得写。
+alter table workflow_run add column external_id text default replace(gen_random_uuid()::text, '-', '');
 update workflow_run set external_id = replace(gen_random_uuid()::text, '-', '') where external_id is null;
 alter table workflow_run alter column external_id set not null;
 create unique index workflow_run_external_id_uq on workflow_run (external_id);

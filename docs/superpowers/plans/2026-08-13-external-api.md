@@ -270,7 +270,7 @@ git add -A && git commit -m "feat(infra): API Key 鉴权管道——依赖倒置
 - Create: `server/src/main/java/com/hify/app/service/AppApiKeyAuthenticator.java`
 - Modify: `server/src/main/java/com/hify/app/api/AppFacade.java`（**只增方法**）
 - Modify: `server/src/main/java/com/hify/app/service/AppFacadeImpl.java`
-- Modify: `server/src/main/java/com/hify/app/service/AppService.java`（create 时生成 appKey）
+(本轮不改 AppService——app_key 由 DB default 生成，见计划修正)
 - Test: `server/src/test/java/com/hify/app/service/AppApiKeyServiceTest.java`
 
 **Interfaces:**
@@ -357,14 +357,17 @@ public class AppApiKeyAuthenticator implements ApiKeyAuthenticator {
 放在 `app/service/` 下（`code-organization.md` §2：service 是业务逻辑唯一所在地；
 它不是 Facade，不放 `api/`）。
 
-- [ ] **Step 4: `AppFacade` 加方法 + `AppService` 生成 appKey**
+- [ ] **Step 4: `AppFacade` 加方法**
 
 ```java
     /** 按对外公开标识定位应用；不存在或已软删返回 empty。对外 API 鉴权后用它换内部 appId。 */
     Optional<Long> findAppIdByKey(String appKey);
 ```
 
-`AppService.create` 里 `app.setAppKey(UUID.randomUUID().toString().replace("-", ""))`。
+> **⚠️ 计划修正（2026-08-13，执行 Task 2 时发现）**：原计划这一步还要在 `AppService.create`
+> 里 `setAppKey(...)`。**取消**——`app_key` 改由 V28 的 column default 生成（spec 决策 2 已更新）。
+> 原因：全量回归炸出 21 个错，大量测试直接用 mapper 插实体、不走 service，Java 侧生成救不了。
+> `AppService` 本轮**一个字都不用改**。
 
 - [ ] **Step 5: 看绿 + Modulith**
 
@@ -433,7 +436,7 @@ git add -A && git commit -m "feat(app): API Key 站内管理接口（创建/列�
 - Create: `server/src/main/java/com/hify/workflow/controller/ExternalWorkflowController.java`
 - Create: `server/src/main/java/com/hify/workflow/dto/ExternalRunResponse.java`
 - Create: `server/src/main/java/com/hify/workflow/service/ExternalWorkflowService.java`
-- Modify: `server/src/main/java/com/hify/workflow/service/WorkflowRunStore.java`（createRun 生成 externalId）
+(本轮不改 WorkflowRunStore——external_id 由 DB default 生成，见计划修正)
 - Modify: `server/src/main/java/com/hify/workflow/mapper/WorkflowRunMapper.java`（byExternalId）
 - Test: `server/src/test/java/com/hify/workflow/service/ExternalWorkflowServiceTest.java`
 - Test: `server/src/test/java/com/hify/workflow/controller/ExternalWorkflowControllerTest.java`
@@ -471,10 +474,12 @@ public record ExternalRunResponse(String runId, String status, Map<String, Objec
                                   String errorMessage, Long elapsedMs, OffsetDateTime createTime) {}
 ```
 
-- [ ] **Step 3: `WorkflowRunStore.createRun` 生成 externalId**
+- [ ] **Step 3: `WorkflowRunMapper` 加按 externalId 查询**
 
-方法签名不变，内部 `run.setExternalId(UUID.randomUUID().toString().replace("-", ""))`。
-`WorkflowRunMapper` 加 `@Select` 的 `selectByExternalId(String externalId)`。
+`@Select` 的 `selectByExternalId(String externalId)`。
+
+> **⚠️ 计划修正（2026-08-13）**：原计划这一步还要改 `WorkflowRunStore.createRun` 生成 externalId。
+> **取消**——同 Task 3 Step 4，改由 V28 的 column default 生成。`WorkflowRunStore` 本轮不用改。
 
 - [ ] **Step 4: `ExternalWorkflowService`**
 

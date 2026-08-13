@@ -46,6 +46,19 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
     }
 
     /**
+     * 对外族 {@code /v1/apps/**} 由 {@link ApiKeyAuthenticationFilter} 独占，本过滤器必须让路。
+     *
+     * <p>⚠️ 不加这个会静默炸掉整条对外链路：App API Key 同样以 {@code "Bearer "} 开头，
+     * 本过滤器会把它当 JWT 解析，失败后走上面第三种走向——直接写 401 并终止链。
+     * 于是无论 ApiKey 过滤器排在前还是后，对外请求都调不通，且报错是「凭证无效/已过期」，
+     * 极难联想到是 JWT 过滤器干的。
+     */
+    @Override
+    protected boolean shouldNotFilter(HttpServletRequest request) {
+        return request.getRequestURI().startsWith(ApiKeyAuthenticationFilter.EXTERNAL_PREFIX);
+    }
+
+    /**
      * 允许在 ASYNC 分派（如 SSE/Flux 回写完成时的异步分派）时重新运行此过滤器。
      * 默认值为 true（跳过），会导致 AuthorizationFilter 在 ASYNC 分派时找不到安全上下文而 403。
      * 覆盖为 false 后，ASYNC 分派仍携带原始请求（含 Authorization 头），JWT 可正常二次验证。

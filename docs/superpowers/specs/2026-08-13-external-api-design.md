@@ -68,7 +68,7 @@
 | # | 决策 | 选择 | 理由 |
 |---|---|---|---|
 | 1 | `appKey` 是什么 | `app` 表加 `app_key` 列，32 位十六进制（`gen_random_uuid()` 去横线），**全局唯一（不带 `where deleted=false`）** | `api-standards.md` §1「appKey 是应用的公开随机标识，仅定位应用」。唯一索引不排除软删行——否则删掉重建可能撞上旧 key，让旧调用方误打到新应用。它**不是密钥**，可以出现在日志和 URL 里 |
-| 2 | 用什么生成随机串 | PG 内建 `gen_random_uuid()`（回填）+ Java `UUID.randomUUID()`（新行），统一 32 hex | PG13+ 内建，**不需要 pgcrypto 扩展**（`V1__init_extensions.sql` 只启用了 vector）。122 位熵，防枚举足够 |
+| 2 | 用什么生成随机串 | PG 内建 `gen_random_uuid()`，且**由 DB column default 生成，不在 Java 里生成**，统一 32 hex | PG13+ 内建，**不需要 pgcrypto 扩展**（`V1__init_extensions.sql` 只启用了 vector）。122 位熵，防枚举足够。<br>**2026-08-13 执行中修正**：原方案是 Java 侧在 `AppService.create` / `WorkflowRunStore.createRun` 生成，实施 Task 2 时全量回归炸出 21 个错——大量测试**直接用 mapper 插实体**、不走 service，NOT NULL 立刻违约。改用 DB default 后零测试改动全绿。更本质的理由：它是「每行都必须有」的不变量而非业务决策，放 default 则任何插入路径（service / 测试直插 / 手工 SQL / 将来的新代码）都不可能产出没有标识的行；放 Java 里则每个插入点都得记得写，漏一个就是线上 500 |
 | 3 | token 怎么存 | **SHA-256 哈希（hex，无盐）**，明文只在创建时返回一次 | ①不存明文、不可逆，库泄露不等于 key 泄露；②**刻意不用 BCrypt**——BCrypt 故意慢（~100ms），对外 API 每个请求验一次是纯延迟税，而 token 是 32 字节 `SecureRandom`（256 位熵），字典/彩虹表在数学上不可能，慢哈希收益为零。这是与用户密码的关键区别；③**刻意不用 `SecretCipher`**——加密意味着可解密回显，我们不需要回显，哈希更安全；④无盐是必要的：确定性哈希才能建唯一索引做 O(1) 查找 |
 | 4 | token 格式 | `hfy_` + Base64URL(32 随机字节) 无填充 = 47 字符 | 固定前缀便于日志识别与泄露扫描（GitHub secret scanning 的通行做法）。库里另存 `token_prefix`（明文前 12 字符）供 UI 列表展示 |
 | 5 | 外部调用的身份主体 | **key 的创建者**（`app_api_key.creator_id`），用户 2026-08-13 拍板 | 谁开的 key 谁担责，配额可按人区分；对比「算 app owner」——多人给同一 app 开 key 时用量混在一起，追不到人 |
