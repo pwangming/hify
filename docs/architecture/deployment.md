@@ -88,8 +88,20 @@
 2. **普通 API**（建应用、传文档、看报表）：浏览器 → nginx `/api/v1/**` → server → PostgreSQL → JSON 返回。
 3. **对话（流式）**：浏览器 → nginx（SSE 透传）→ server：配额检查 → 记忆装配 → RAG 检索（pgvector）
    → 云端 LLM（流式）→ token 逐段经 SSE 回推浏览器 → 结束后事件落用量。全程虚拟线程挂起等待，不占平台线程。
-4. **工作流 API 触发**：第三方系统 → nginx `/v1/apps/{appKey}/**` → server（API Key 校验 → 配额）
-   → 工作流引擎逐节点执行（LLM 节点出网 / 检索节点查 pgvector / 代码节点调 sandbox / HTTP 节点出网）→ 返回或异步回调。
+4. **工作流 API 触发**（2026-08-13 落地）：第三方系统 → nginx `/v1/apps/{appKey}/**` → server
+   （`ApiKeyAuthenticationFilter` 校验 App API Key → 401 / `WorkflowRunService` 内配额检查 → 429）
+   → 工作流引擎逐节点执行（LLM 节点出网 / 检索节点查 pgvector / 代码节点调 sandbox / HTTP 节点出网）→ 同步返回结果。
+
+   ```bash
+   curl -X POST https://<host>/v1/apps/<appKey>/workflows/run \
+        -H "Authorization: Bearer hfy_xxxxx" \
+        -H "Content-Type: application/json" \
+        -d '{"inputs": {"topic": "季度总结"}}'
+   # → {"code":200,"data":{"runId":"<32位十六进制>","status":"succeeded","outputs":{...}}}
+   curl https://<host>/v1/apps/<appKey>/workflows/runs/<runId> -H "Authorization: Bearer hfy_xxxxx"
+   ```
+
+   `appKey` 与密钥在「应用管理 → 工作流应用行 → API 密钥」里生成，**明文只显示一次**。
 5. **文档入库**：上传 → 存文档元数据 → 后台虚拟线程任务：解析分段 → 调 embedding API（批量池）
    → chunk 与向量同事务写入 PostgreSQL → 更新状态，前端轮询进度。
 

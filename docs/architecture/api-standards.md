@@ -17,6 +17,13 @@
 - `<module>` 即 code-organization.md 第 1 节的模块名；admin 接口写在各模块 `controller/` 下，没有独立 admin 模块。
 - 对外 API 仅 conversation、workflow 两个模块有。`{appKey}` 是应用的公开随机标识（非自增 id），
   仅定位应用；身份由 Header 中的 API Key token 证明，token 必须属于该 app，否则 401。
+- **落地状态（2026-08-13）**：workflow 族已实现 `POST /v1/apps/{appKey}/workflows/run` 与
+  `GET /v1/apps/{appKey}/workflows/runs/{runId}`；**conversation 族尚未实现**（等有调用方）。
+  鉴权在 `infra` 的 `ApiKeyAuthenticationFilter`（与 `JwtAuthenticationFilter` 按路径互斥——
+  对外族不吃 JWT），校验逻辑经 `ApiKeyAuthenticator` 接口倒置到 app 模块。
+  三种失败（appKey 不存在 / token 错 / token 不属于该 app）返回**完全相同**的
+  401 `{"code":10002,"message":"凭证无效"}`，不给 appKey 枚举探针。
+  设计详见 `docs/superpowers/specs/2026-08-13-external-api-design.md`。
 - 版本策略：版本号只在路径（`v1`）。**新增字段不算破坏性变更**（客户端必须容忍未知字段）；
   改字段语义、删字段、改错误码含义才升 v2。一期不会有 v2。
 - **唯一的模块无关系统端点**：`GET /api/v1/health`（不带 `<module>` 段），供前端与负载均衡探活，
