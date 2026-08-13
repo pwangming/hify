@@ -26,8 +26,22 @@ export interface App {
   toolIds: string[]
   ownerId: string
   status: AppStatus
+  /** 对外 API 路径里的公开随机标识（/v1/apps/{appKey}/**）。不是密钥，可展示。 */
+  appKey: string
   createTime: string
   updateTime: string
+}
+
+/**
+ * 应用对外 API Key（对齐后端 ApiKeyResponse）。
+ * token 只在「新建」响应里有值，列表恒为 null——明文不落库，创建之后再也取不回来。
+ */
+export interface ApiKey {
+  id: string
+  name: string
+  tokenPrefix: string
+  token: string | null
+  createTime: string
 }
 
 /** 创建/编辑共用表单。type 本轮固定 chat（api 层补）。modelId 选填（C1 起支持模型选择器）。 */

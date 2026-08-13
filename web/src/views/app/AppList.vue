@@ -16,6 +16,7 @@ import { useUserStore } from '@/stores/user'
 import { formatDateTime } from '@/utils/datetime'
 import PageHeader from '@/components/PageHeader.vue'
 import ContentCard from '@/components/ContentCard.vue'
+import ApiKeyDialog from '@/views/app/components/ApiKeyDialog.vue'
 
 const NAME_MAX = 50
 const DESC_MAX = 200
@@ -40,6 +41,15 @@ const loading = ref(false)
 /** 团队共享制：仅 owner 或 Admin 可改/删/启停（与后端 10004 双保险）。 */
 function canModify(app: App): boolean {
   return userStore.isAdmin || app.ownerId === userStore.user?.id
+}
+
+// 对外 API 密钥：仅工作流应用有（本轮对外 API 只有 workflow 族，见 spec 决策 14）
+const keyDialogVisible = ref(false)
+const keyDialogApp = ref<App | null>(null)
+
+function openApiKeys(app: App) {
+  keyDialogApp.value = app
+  keyDialogVisible.value = true
 }
 
 async function load() {
@@ -324,6 +334,13 @@ async function submitForm() {
                 @click="openDesign(row as App)"
                 >编排</el-button
               >
+              <el-button
+                v-if="(row as App).type === 'workflow'"
+                size="small"
+                :data-test="`api-keys-${(row as App).id}`"
+                @click="openApiKeys(row as App)"
+                >API 密钥</el-button
+              >
               <template v-if="canModify(row as App)">
                 <el-button
                   v-if="(row as App).status === 'enabled'"
@@ -464,6 +481,12 @@ async function submitForm() {
         <el-button type="primary" data-test="form-submit" @click="submitForm">确定</el-button>
       </template>
     </el-dialog>
+
+    <ApiKeyDialog
+      v-model="keyDialogVisible"
+      :app="keyDialogApp"
+      :can-modify="keyDialogApp ? canModify(keyDialogApp) : false"
+    />
   </div>
 </template>
 

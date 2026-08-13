@@ -280,6 +280,6 @@ public class AppService {
                 e.getModelId(), modelName, modelUsable,
                 e.getConfig() == null ? new AppConfig(null, false) : e.getConfig(),
                 datasetIds, toolIds,
-                e.getOwnerId(), e.getStatus(), e.getCreateTime(), e.getUpdateTime());
+                e.getOwnerId(), e.getStatus(), e.getAppKey(), e.getCreateTime(), e.getUpdateTime());
     }
 }
