@@ -22,6 +22,8 @@ const keys = ref<ApiKey[]>([])
 const loading = ref(false)
 const creating = ref(false)
 const newName = ref('')
+/** 名称为空时禁用新建按钮——此前是点了静默无反应，用户完全看不出为什么（2026-08-13 修）。 */
+const canCreate = computed(() => newName.value.trim().length > 0)
 /** 刚创建出来的明文 token——**关闭对话框即丢失**，后端不保存明文。 */
 const plaintext = ref<string | null>(null)
 
@@ -129,7 +131,13 @@ defineExpose({ doDelete })
         class="api-key__name"
         @keyup.enter="onCreate"
       />
-      <el-button type="primary" :loading="creating" data-test="key-create" @click="onCreate">
+      <el-button
+        type="primary"
+        :loading="creating"
+        :disabled="!canCreate"
+        data-test="key-create"
+        @click="onCreate"
+      >
         新建密钥
       </el-button>
     </div>

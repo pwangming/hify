@@ -102,14 +102,27 @@ describe('ApiKeyDialog', () => {
     expect(navigator.clipboard.writeText).toHaveBeenCalledWith('hfy_zzzzzzzzTHEFULLTOKEN')
   })
 
-  it('名称为空时不发请求', async () => {
+  // 此前这条断言的是「点了不发请求」——那把「静默无反应」这个 bug 固化成了契约：
+  // 用户点了按钮什么都没发生、也看不出为什么（2026-08-13 真机复现）。
+  // 正确的契约是：名称为空时按钮**禁用**，用户一眼看出要先填名字。
+  it('名称为空时新建按钮禁用', async () => {
     const wrapper = mountDialog()
     await flushPromises()
 
-    await wrapper.find('[data-test="key-create"]').trigger('click')
+    expect(wrapper.find('[data-test="key-create"]').attributes('disabled')).toBeDefined()
+
+    await wrapper.find('[data-test="key-name"]').setValue('填了名字')
+    await flushPromises()
+    expect(wrapper.find('[data-test="key-create"]').attributes('disabled')).toBeUndefined()
+  })
+
+  it('只填空白字符仍然禁用', async () => {
+    const wrapper = mountDialog()
     await flushPromises()
 
-    expect(createApiKey).not.toHaveBeenCalled()
+    await wrapper.find('[data-test="key-name"]').setValue('   ')
+    await flushPromises()
+    expect(wrapper.find('[data-test="key-create"]').attributes('disabled')).toBeDefined()
   })
 
   it('无修改权限时不显示新建与删除', async () => {
