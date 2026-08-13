@@ -1,5 +1,6 @@
 package com.hify.infra.security;
 
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -37,7 +38,8 @@ public class SecurityConfig {
             JwtService jwtService,
             SecurityResponseWriter responseWriter,
             RestAuthenticationEntryPoint authenticationEntryPoint,
-            RestAccessDeniedHandler accessDeniedHandler) throws Exception {
+            RestAccessDeniedHandler accessDeniedHandler,
+            ObjectProvider<ApiKeyAuthenticator> apiKeyAuthenticatorProvider) throws Exception {
 
         http
                 .csrf(AbstractHttpConfigurer::disable)
@@ -52,10 +54,16 @@ public class SecurityConfig {
                         .requestMatchers("/api/v1/demo-items/**").permitAll()
                         // identity 模块落地登录接口后即生效；现在先放行，避免将来改安全配置
                         .requestMatchers("/api/v1/identity/login").permitAll()
-                        // 对外 API：身份由 App API Key 证明，后续在该前缀加独立过滤器，这里不套 JWT
+                        // 对外 API：身份由 App API Key 证明，不套 JWT。这里的 permitAll 只是让
+                        // Spring Security 的授权决策放行——真正的鉴权在 ApiKeyAuthenticationFilter 里做，
+                        // 校验不过直接 401 终止，根本到不了这一步（2026-08-13 落地）。
                         .requestMatchers("/v1/apps/**").permitAll()
                         .requestMatchers("/api/v1/admin/**").hasRole("ADMIN")
                         .anyRequest().authenticated())
+                // 两个验票员按路径互斥（各自 shouldNotFilter），先后顺序不影响正确性，
+                // 这里按「对外族在前」排列只为阅读顺序与路由三族表一致。
+                .addFilterBefore(new ApiKeyAuthenticationFilter(apiKeyAuthenticatorProvider, responseWriter),
+                        UsernamePasswordAuthenticationFilter.class)
                 .addFilterBefore(new JwtAuthenticationFilter(jwtService, responseWriter),
                         UsernamePasswordAuthenticationFilter.class)
                 .exceptionHandling(ex -> ex

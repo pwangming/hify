@@ -2289,3 +2289,83 @@ target 恢复 UP、告警回到 `inactive`、四条规则回到 `health=ok`。
   因为 `ResilienceBundle` 是手工建实例、不走 Resilience4j 的 Registry，Spring Boot 自动绑定看不见。修法属 P1。
 - **第 5 条告警**（非长耗时接口 P95 > 500ms）：没有基线，阈值只能猜。
 - ELK/Loki、Jaeger/Zipkin、cAdvisor、PagerDuty —— 单体不需要，见笔记 §11.7。
+
+## 2026-08-13 应用对外 API（`/v1/apps/{appKey}/workflows/**`）
+
+路由三族的第三族落地。设计见 `docs/superpowers/specs/2026-08-13-external-api-design.md`。
+本轮同时焊死了一个隐患：`SecurityConfig` 对 `/v1/apps/**` 是 `permitAll`，而此前门后没有任何
+controller 也没有任何鉴权——谁将来加了第一个接口，安全管道不会拦他。现在过滤器兜底拒绝。
+
+### 准备
+
+```bash
+# 配置在 jar 里，必须重打包换进程（docker restart 不生效）
+docker compose --profile app up -d --build hify-server
+# nginx 只开 HTTPS（自签证书），curl 一律带 -k；直连 8080 不通（端口未暴露）
+JWT=$(curl -sk -X POST https://127.0.0.1/api/v1/identity/login \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"admin","password":"'"$HIFY_ADMIN_PASSWORD"'"}' | jq -r .data.token)
+```
+
+### 九条验收（2026-08-13 实测全过）
+
+| # | 操作 | 期望 | 实测 |
+|---|---|---|---|
+| 1 | 前端「应用管理」→ 工作流应用行 →「API 密钥」→ 新建 | 弹出明文，提示只显示一次 | ✅ `hfy_6P2FvONz…` |
+| 2 | 站内 `GET .../api-keys` | `token` 字段为 **null** | ✅ `"token":null` |
+| 3 | 正确 Key 触发 `POST /v1/apps/{appKey}/workflows/run` | 200 + `runId` 是 32 位十六进制 | ✅ `38b1e150…` |
+| 4 | 响应体检查 | **不含 `nodeRuns`** | ✅ 画布内部结构未泄露 |
+| 5 | 错 token | 401 `{"code":10002,"message":"凭证无效"}` | ✅ |
+| 6 | 对的 token 配**别的 app** 的 appKey | 与第 5 条**完全一致**的响应 | ✅ 一字不差 |
+| 7 | 带站内 **JWT** 调对外 API | 401（对外族不吃 JWT） | ✅ |
+| 8 | 拿 app-B 的**合法** key 查 app-A 的 runId | 404「运行记录不存在」 | ✅ `code:10005` |
+| 9 | 删除 Key 后再调 | 401 | ✅ |
+
+第 6 条是本轮最重要的一条：**三种失败（appKey 不存在 / token 错 / token 不属于该 app）
+必须返回一字不差的响应**，否则就给了攻击者一个 appKey 枚举探针。
+
+第 8 条容易验漏。直觉上会拿「A 的 token + B 的 appKey」去试，但那会被**过滤器**在更早一层
+打成 401，根本走不到归属校验。要真正验证 `ExternalWorkflowService.getRun` 里的归属校验，
+必须**先给 B 建一把合法 key**，再拿它查 A 的 runId。实测返回 404，且与「查一个纯粹不存在的
+runId」措辞完全一致——不确认存在性。
+
+### 故意搞错（确认那条路真的被测试守着）
+
+对外 API 有一个会静默炸掉整条链路的坑：App API Key 和 JWT 都以 `Bearer ` 开头，
+`JwtAuthenticationFilter` 见到就会当令牌解析、失败后直接写 401 终止链。两个过滤器必须
+按路径互斥。把 `JwtAuthenticationFilter.shouldNotFilter` 的返回值取反：
+
+```java
+return !request.getRequestURI().startsWith(ApiKeyAuthenticationFilter.EXTERNAL_PREFIX);  // 故意改反
+```
+
+```bash
+cd server && mvn -o test -Dtest='ExternalWorkflowControllerTest,AppApiKeyControllerTest,AppControllerTest'
+```
+
+实测 **10 条失败**（3 个测试类全中），报错清一色 `Status expected:<200> but was:<401>`：
+站内接口因 JWT 过滤器不再工作而集体 401，对外接口因 JWT 过滤器把 API Key 当令牌吃掉而 401。
+改回来后 14 条全绿。
+
+> **红灯**：改反了测试仍然全绿 —— 说明测试没真正走过滤器链（比如用了 `@AutoConfigureMockMvc(addFilters = false)`），
+> 那条互斥规则等于没人守，必须补到能抓住为止。
+
+### ⚠️ 运维提示：停用用户时记得删他的 Key
+
+`app_api_key.creator_id` 指向 `sys_user`，但 `code-organization.md` 明文禁止依赖 `identity`
+模块，且 `identity/api/` 目前是空包、没有 Facade——**系统查不到创建者账号是否已停用**。
+所以某人被停用/离职后，他之前开的 API Key 仍然可用。
+
+- 短期：管理员停用用户时，手动去「应用管理 → API 密钥」删掉他名下的 key；
+- 长期：`identity` 出 `IdentityFacade.isActive(userId)`，`app` 加依赖后在校验链里补一步。
+
+这是本轮已知的真实架构缺口，**不要用「偷偷 import identity」的方式绕过 Modulith**。
+
+### 这一轮明确没做的（别以为漏了）
+
+- **对话族对外 API**（`/v1/apps/{appKey}/chat/**`）与 `conversation.external_id` 列。
+  随机外部标识的机制已拍板（同 `workflow_run.external_id`），等有调用方直接照做。
+- 对外 SSE（workflow 同步执行，一次 POST 拿完整结果即可）。
+- `last_used_at`（每请求一次 UPDATE 是写放大）、key 启停开关（不用就删）。
+- 对外运行历史列表（第三方拿得到自己的 runId，开列表等于给他看全 app 的运行记录）。
+- 对外 API 的 IP/Key 级限流、`Idempotency-Key`（后者 api-standards §6 已列为二期观察项）。

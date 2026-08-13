@@ -35,7 +35,7 @@ class AppFacadeImplTest {
         mapper = mock(AppMapper.class);
         relMapper = mock(AppDatasetRelMapper.class);
         toolRelMapper = mock(AppToolRelMapper.class);
-        facade = new AppFacadeImpl(mapper, relMapper, toolRelMapper);
+        facade = new AppFacadeImpl(mapper, relMapper, toolRelMapper, mock(AppApiKeyService.class));
     }
 
     private App app(String type, String status, Long modelId) {

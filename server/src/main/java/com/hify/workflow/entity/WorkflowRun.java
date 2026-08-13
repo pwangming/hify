@@ -25,6 +25,12 @@ public class WorkflowRun extends BaseEntity {
     private String errorMessage;
     private Long elapsedMs;
 
+    /**
+     * 对外随机标识（32 位十六进制）。对外 API 只回传它，自增 id 不出模块
+     * （api-standards.md §4 / database-standards.md §1.3，防枚举遍历）。
+     */
+    private String externalId;
+
     public Long getAppId() { return appId; }
     public void setAppId(Long appId) { this.appId = appId; }
 
@@ -48,4 +54,7 @@ public class WorkflowRun extends BaseEntity {
 
     public Long getElapsedMs() { return elapsedMs; }
     public void setElapsedMs(Long elapsedMs) { this.elapsedMs = elapsedMs; }
+
+    public String getExternalId() { return externalId; }
+    public void setExternalId(String externalId) { this.externalId = externalId; }
 }

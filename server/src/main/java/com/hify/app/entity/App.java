@@ -25,6 +25,13 @@ public class App extends BaseEntity {
     private Long ownerId;
     private String status;
 
+    /**
+     * 对外公开随机标识（32 位十六进制），出现在对外 API 路径 {@code /v1/apps/{appKey}/**}。
+     * 它<b>不是密钥</b>——身份由 Header 里的 API Key token 证明，本字段只负责定位应用，可入日志。
+     * 见 api-standards.md §1 与 spec 2026-08-13-external-api-design.md 决策 1。
+     */
+    private String appKey;
+
     public String getName() { return name; }
     public void setName(String name) { this.name = name; }
 
@@ -45,4 +52,7 @@ public class App extends BaseEntity {
 
     public String getStatus() { return status; }
     public void setStatus(String status) { this.status = status; }
+
+    public String getAppKey() { return appKey; }
+    public void setAppKey(String appKey) { this.appKey = appKey; }
 }

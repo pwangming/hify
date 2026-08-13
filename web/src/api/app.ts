@@ -1,5 +1,5 @@
 import { request } from '@/api/request'
-import type { App, AppForm, AppType, PageResult } from '@/types/app'
+import type { ApiKey, App, AppForm, AppType, PageResult } from '@/types/app'
 
 // baseURL 已含 /api/v1（见 api/request.ts），此处只拼模块内路径。成员资源，放 api/ 根（不进 admin/）。
 const BASE = '/app/apps'
@@ -37,4 +37,21 @@ export function enableApp(id: string) {
 /** 停用。后端：POST .../{id}/disable */
 export function disableApp(id: string) {
   return request.post<void>(`${BASE}/${id}/disable`)
+}
+
+// ---- 对外 API Key（站内管理；用 Key 去调的对外接口不经前端）----
+
+/** 某应用的 Key 列表（token 恒为 null）。后端：GET .../{id}/api-keys */
+export function listApiKeys(appId: string) {
+  return request.get<ApiKey[]>(`${BASE}/${appId}/api-keys`)
+}
+
+/** 新建 Key。响应里的 token 是明文，**只此一次**，页面必须当场让用户复制走。 */
+export function createApiKey(appId: string, name: string) {
+  return request.post<ApiKey>(`${BASE}/${appId}/api-keys`, { name })
+}
+
+/** 删除 Key（软删，幂等）。后端：DELETE .../{id}/api-keys/{keyId} */
+export function deleteApiKey(appId: string, keyId: string) {
+  return request.delete<void>(`${BASE}/${appId}/api-keys/${keyId}`)
 }

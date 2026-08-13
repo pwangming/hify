@@ -11,8 +11,8 @@
 | identity | `sys_user` | Admin/Member 用角色字段区分，不单独建角色表 |
 | provider | `model_provider` | 供应商实例（协议、地址、加密 Key、韧性配置，见 llm-resilience.md 字段表） |
 | | `ai_model` | 具体模型，区分 chat / embedding 类型；V26 加 `input_price`/`output_price`（元/百万 token，可空） |
-| app | `app` | 应用，类型字段区分对话型/工作流型；Agent 配置是对话型 app 的 jsonb 配置 |
-| | `app_api_key` | 应用对外 API Key |
+| app | `app` | 应用，类型字段区分对话型/工作流型；Agent 配置是对话型 app 的 jsonb 配置；V28 加 `app_key`（对外 API 路径里的公开随机标识，32 位十六进制，**全局唯一含软删行**——软删后重建不得复用旧 key） |
+| | `app_api_key` | 应用对外 API Key；V28 落地：`app_id/name/token_hash/token_prefix/creator_id` + BaseEntity。**明文不落库**，只存 SHA-256 hex（无盐——token 是 256 位随机串，彩虹表不可能；确定性哈希才能建唯一索引 O(1) 查）与前 12 字符供展示。`creator_id` 是外部调用的身份主体：配额与用量记在他名下，且合成身份的角色恒为 member |
 | | `app_dataset_rel` | 应用 ↔ 知识库 多对多 |
 | | `app_tool_rel` | 应用 ↔ 工具 多对多；T2 已落地 V24：`app_id/tool_id` + BaseEntity 字段，tool_id 跨模块弱引用，Agent 应用勾选启用哪些工具 |
 | conversation | `conversation` | 会话 |
@@ -21,7 +21,7 @@
 | | `kb_document` | 文档元数据 + 原始文件（bytea 列；一库通吃，随 pg_dump 一份备齐） |
 | | `kb_chunk` | 分段，embedding 向量列在本表（pgvector，HNSW 索引） |
 | workflow | `workflow_def` | 画布定义（jsonb graph），带版本号，(app_id, version) 唯一 |
-| | `workflow_run` | 运行实例（状态机；scaling-path.md 阶段 2 的 SKIP LOCKED 任务表即本表） |
+| | `workflow_run` | 运行实例（状态机；scaling-path.md 阶段 2 的 SKIP LOCKED 任务表即本表）；V28 加 `external_id`（对外 API 只回传它，自增 id 不出模块） |
 | | `workflow_node_run` | 节点级执行日志 |
 | tool | `tool` | 统一注册表；T1 已落地 V23：`name/description/source/enabled/spec/owner_id` + BaseEntity 字段，`source` 区分 builtin / openapi / mcp；内置工具 `spec/owner_id` 为空。`spec jsonb` 经 `kind` 字段承载两种形状（T4a 引入 `ToolSpec` 多态）：openapi 存 `baseUrl/operations/rawSpec`，mcp 存 `url/transport/tools 快照/discoveredAt`；两者的鉴权头都只存密文。V25 给存量 openapi 行补了 `kind` 标记 |
 | usage | `llm_call_log` | 每次模型调用流水；V26 加 `source`，V27 起含 `duration_ms/status/error_code`，失败轮也落行（token=0），聚合仅成功累加 |

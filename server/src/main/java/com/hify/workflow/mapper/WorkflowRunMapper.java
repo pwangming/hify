@@ -23,6 +23,13 @@ public interface WorkflowRunMapper extends BaseMapper<WorkflowRun> {
             + "order by create_time desc, id desc limit #{limit}")
     List<WorkflowRun> firstPage(@Param("appId") Long appId, @Param("limit") int limit);
 
+    /**
+     * 按对外随机标识定位运行（对外 API 专用）。返回全列——调用方要 outputs。
+     * 归属校验（run 是否属于该 appKey 的应用）由 service 做，本方法只负责取。
+     */
+    @Select("select * from workflow_run where external_id = #{externalId} and deleted = false")
+    WorkflowRun selectByExternalId(@Param("externalId") String externalId);
+
     /** 游标翻页：keyset (create_time,id) 严格递减（db-standards §4 消息流模板同款）。 */
     @Select("select id, app_id, def_id, user_id, status, error_message, elapsed_ms, create_time, update_time "
             + "from workflow_run where app_id = #{appId} and deleted = false "

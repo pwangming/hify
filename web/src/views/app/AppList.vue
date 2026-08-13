@@ -16,6 +16,7 @@ import { useUserStore } from '@/stores/user'
 import { formatDateTime } from '@/utils/datetime'
 import PageHeader from '@/components/PageHeader.vue'
 import ContentCard from '@/components/ContentCard.vue'
+import ApiKeyDialog from '@/views/app/components/ApiKeyDialog.vue'
 
 const NAME_MAX = 50
 const DESC_MAX = 200
@@ -40,6 +41,15 @@ const loading = ref(false)
 /** 团队共享制：仅 owner 或 Admin 可改/删/启停（与后端 10004 双保险）。 */
 function canModify(app: App): boolean {
   return userStore.isAdmin || app.ownerId === userStore.user?.id
+}
+
+// 对外 API 密钥：仅工作流应用有（本轮对外 API 只有 workflow 族，见 spec 决策 14）
+const keyDialogVisible = ref(false)
+const keyDialogApp = ref<App | null>(null)
+
+function openApiKeys(app: App) {
+  keyDialogApp.value = app
+  keyDialogVisible.value = true
 }
 
 async function load() {
@@ -270,15 +280,15 @@ async function submitForm() {
 
     <ContentCard>
       <el-table v-loading="loading" :data="apps" data-test="app-table">
-        <el-table-column prop="name" label="名称" />
-        <el-table-column label="类型">
+        <el-table-column prop="name" label="名称" min-width="160" />
+        <el-table-column label="类型" min-width="90">
           <template #default="{ row }">
             <el-tag :type="(row as App).type === 'workflow' ? 'warning' : 'primary'">
               {{ (row as App).type === 'workflow' ? '工作流' : '对话' }}
             </el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="模型">
+        <el-table-column label="模型" min-width="150">
           <template #default="{ row }">
             <span v-if="(row as App).modelName"
               >{{ (row as App).modelName
@@ -287,24 +297,24 @@ async function submitForm() {
             <span v-else class="app-list__muted">未配置</span>
           </template>
         </el-table-column>
-        <el-table-column label="归属">
+        <el-table-column label="归属" min-width="110">
           <template #default="{ row }">
             <el-tag :type="(row as App).ownerId === userStore.user?.id ? 'success' : 'info'">
               {{ (row as App).ownerId === userStore.user?.id ? '我创建' : '其他成员' }}
             </el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="状态">
+        <el-table-column label="状态" min-width="90">
           <template #default="{ row }">
             <el-tag :type="(row as App).status === 'enabled' ? 'success' : 'info'">
               {{ (row as App).status === 'enabled' ? '启用' : '停用' }}
             </el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="创建时间">
+        <el-table-column label="创建时间" min-width="170">
           <template #default="{ row }">{{ formatDateTime((row as App).createTime) }}</template>
         </el-table-column>
-        <el-table-column label="操作" width="320">
+        <el-table-column label="操作" width="400" fixed="right">
           <template #default="{ row }">
             <div class="app-list__ops">
               <el-button
@@ -323,6 +333,13 @@ async function submitForm() {
                 :data-test="`design-${(row as App).id}`"
                 @click="openDesign(row as App)"
                 >编排</el-button
+              >
+              <el-button
+                v-if="(row as App).type === 'workflow'"
+                size="small"
+                :data-test="`api-keys-${(row as App).id}`"
+                @click="openApiKeys(row as App)"
+                >API 密钥</el-button
               >
               <template v-if="canModify(row as App)">
                 <el-button
@@ -464,6 +481,12 @@ async function submitForm() {
         <el-button type="primary" data-test="form-submit" @click="submitForm">确定</el-button>
       </template>
     </el-dialog>
+
+    <ApiKeyDialog
+      v-model="keyDialogVisible"
+      :app="keyDialogApp"
+      :can-modify="keyDialogApp ? canModify(keyDialogApp) : false"
+    />
   </div>
 </template>
 
@@ -487,6 +510,13 @@ async function submitForm() {
   display: flex;
   align-items: center;
   gap: $spacing-sm;
+  // 不换行 + 不收缩：宁可让 el-table 出横向滚动条，也不要把按钮压成看不清文字的方块。
+  // 各列都设了 min-width，总宽超出容器时 el-table 才会真的给滚动条（2026-08-13 修）。
+  flex-wrap: nowrap;
+
+  :deep(.el-button) {
+    flex-shrink: 0;
+  }
 }
 .app-list__pager {
   margin-top: $spacing-md;
