@@ -19,4 +19,15 @@ public interface AppFacade {
      * enabled 原样透传，草稿编辑不看启停、触发运行由 workflow 侧拒绝 disabled。
      */
     Optional<WorkflowAppView> findWorkflowApp(Long appId);
+
+    /**
+     * 按对外公开标识（{@code appKey}）定位应用，返回内部自增 id；不存在或已软删返回
+     * {@link Optional#empty()}。
+     *
+     * <p>用途：对外 API {@code /v1/apps/{appKey}/**} 的调用方（workflow 模块）在鉴权通过后，
+     * 用它把路径里的随机标识换成内部 appId，再走既有的站内业务方法。
+     * appKey 是公开标识不是密钥——身份由 Header 里的 API Key 证明，鉴权已在安全过滤器完成，
+     * 本方法只做定位、不做任何权限判断。
+     */
+    Optional<Long> findAppIdByKey(String appKey);
 }

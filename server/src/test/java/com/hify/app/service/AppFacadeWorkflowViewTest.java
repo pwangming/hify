@@ -24,7 +24,8 @@ class AppFacadeWorkflowViewTest {
     @BeforeEach
     void setUp() {
         appMapper = mock(AppMapper.class);
-        facade = new AppFacadeImpl(appMapper, mock(AppDatasetRelMapper.class), mock(AppToolRelMapper.class));
+        facade = new AppFacadeImpl(appMapper, mock(AppDatasetRelMapper.class), mock(AppToolRelMapper.class),
+                mock(AppApiKeyService.class));
     }
 
     private App app(String type, String status) {

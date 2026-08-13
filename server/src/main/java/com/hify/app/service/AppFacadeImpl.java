@@ -26,11 +26,14 @@ public class AppFacadeImpl implements AppFacade {
     private final AppMapper appMapper;
     private final AppDatasetRelMapper relMapper;
     private final AppToolRelMapper toolRelMapper;
+    private final AppApiKeyService apiKeyService;
 
-    public AppFacadeImpl(AppMapper appMapper, AppDatasetRelMapper relMapper, AppToolRelMapper toolRelMapper) {
+    public AppFacadeImpl(AppMapper appMapper, AppDatasetRelMapper relMapper, AppToolRelMapper toolRelMapper,
+                         AppApiKeyService apiKeyService) {
         this.appMapper = appMapper;
         this.relMapper = relMapper;
         this.toolRelMapper = toolRelMapper;
+        this.apiKeyService = apiKeyService;
     }
 
     @Override
@@ -67,5 +70,14 @@ public class AppFacadeImpl implements AppFacade {
         }
         return Optional.of(new WorkflowAppView(app.getId(), app.getOwnerId(),
                 AppStatus.ENABLED.value().equals(app.getStatus())));
+    }
+
+    @Override
+    public Optional<Long> findAppIdByKey(String appKey) {
+        if (appKey == null || appKey.isBlank()) {
+            return Optional.empty();
+        }
+        App app = apiKeyService.findByAppKey(appKey);
+        return app == null ? Optional.empty() : Optional.of(app.getId());
     }
 }
