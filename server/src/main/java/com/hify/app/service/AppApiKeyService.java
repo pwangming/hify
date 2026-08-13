@@ -1,6 +1,7 @@
 package com.hify.app.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.hify.app.dto.ApiKeyResponse;
 import com.hify.app.entity.App;
 import com.hify.app.entity.AppApiKey;
 import com.hify.app.mapper.AppApiKeyMapper;
@@ -16,7 +17,6 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
-import java.time.OffsetDateTime;
 import java.util.Base64;
 import java.util.HexFormat;
 import java.util.List;
@@ -50,13 +50,9 @@ public class AppApiKeyService {
         this.appMapper = appMapper;
     }
 
-    /** 创建结果：{@code token} 是明文，<b>仅此一次</b>，之后无法找回。 */
-    public record CreatedKey(Long id, String name, String tokenPrefix, String token,
-                             OffsetDateTime createTime) {
-    }
-
+    /** 创建：响应里的 {@code token} 是明文，<b>仅此一次</b>，之后无法找回。 */
     @Transactional
-    public CreatedKey create(Long appId, String name, CurrentUser current) {
+    public ApiKeyResponse create(Long appId, String name, CurrentUser current) {
         App app = loadAppOrThrow(appId);
         assertCanModify(app, current);
 
@@ -72,15 +68,22 @@ public class AppApiKeyService {
         entity.setCreatorId(current.userId());
         keyMapper.insert(entity);
 
-        return new CreatedKey(entity.getId(), name, entity.getTokenPrefix(), token, entity.getCreateTime());
+        return new ApiKeyResponse(entity.getId(), name, entity.getTokenPrefix(), token, entity.getCreateTime());
     }
 
-    /** 某应用下的全部 Key（不含明文，永远取不回来）。 */
-    public List<AppApiKey> list(Long appId, CurrentUser current) {
+    /**
+     * 某应用下的全部 Key，{@code token} 恒为 null（明文永远取不回来）。
+     * 返回 DTO 而非实体：ArchUnit「协议层不碰数据访问」禁止 controller 依赖 entity，
+     * 投影在 service 完成（code-organization.md §2「Entity ↔ DTO 转换写在 service 层」）。
+     */
+    public List<ApiKeyResponse> list(Long appId, CurrentUser current) {
         loadAppOrThrow(appId);   // 存在性校验；读操作全员放行（团队共享制）
         return keyMapper.selectList(new LambdaQueryWrapper<AppApiKey>()
-                .eq(AppApiKey::getAppId, appId)
-                .orderByDesc(AppApiKey::getId));
+                        .eq(AppApiKey::getAppId, appId)
+                        .orderByDesc(AppApiKey::getId))
+                .stream()
+                .map(k -> new ApiKeyResponse(k.getId(), k.getName(), k.getTokenPrefix(), null, k.getCreateTime()))
+                .toList();
     }
 
     /** 软删。删不存在的 key 也算成功（DELETE 幂等，api-standards §2.2）。 */

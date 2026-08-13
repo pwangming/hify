@@ -1,5 +1,6 @@
 package com.hify.app.service;
 
+import com.hify.app.dto.ApiKeyResponse;
 import com.hify.app.entity.App;
 import com.hify.app.entity.AppApiKey;
 import com.hify.app.mapper.AppApiKeyMapper;
@@ -48,7 +49,7 @@ class AppApiKeyServiceTest {
     @Test
     @DisplayName("生成的 token 带 hfy_ 前缀、长度 47，且实体只存哈希不存明文")
     void 生成格式与明文不落库() {
-        AppApiKeyService.CreatedKey created = service.create(APP_ID, "生产环境", owner);
+        ApiKeyResponse created = service.create(APP_ID, "生产环境", owner);
 
         assertThat(created.token()).startsWith("hfy_").hasSize(47);
         assertThat(created.tokenPrefix()).isEqualTo(created.token().substring(0, 12));
@@ -63,8 +64,8 @@ class AppApiKeyServiceTest {
     @Test
     @DisplayName("同一明文两次哈希结果相同——确定性哈希才能建唯一索引做 O(1) 查找")
     void 哈希稳定() {
-        AppApiKeyService.CreatedKey a = service.create(APP_ID, "k1", owner);
-        AppApiKeyService.CreatedKey b = service.create(APP_ID, "k2", owner);
+        ApiKeyResponse a = service.create(APP_ID, "k1", owner);
+        ApiKeyResponse b = service.create(APP_ID, "k2", owner);
 
         assertThat(AppApiKeyService.sha256Hex(a.token()))
                 .isEqualTo(AppApiKeyService.sha256Hex(a.token()))
